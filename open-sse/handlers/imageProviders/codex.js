@@ -3,20 +3,20 @@ import { randomUUID } from "node:crypto";
 import { nowSec } from "./_base.js";
 import { PROVIDERS } from "../../config/providers.js";
 import { ensureCodexCliVersion, getCodexCliVersion } from "../../services/codexCliVersion.js";
+import { getCodexModelCatalog } from "../../services/codexModelCatalog.js";
 
 const CODEX_RESPONSES_URL = PROVIDERS["codex"].baseUrl;
 const CODEX_ORIGINATOR = "codex_cli_rs";
 ensureCodexCliVersion(); // warm runtime version cache (fail-open)
 const CODEX_MODEL_SUFFIX = "-image";
 const CODEX_REF_DETAIL = "high";
-const CODEX_IMAGES_MAIN_MODEL = "gpt-5.5";
-const CODEX_TOOL_IMAGE_MODELS = new Set([
-  "gpt-image-1.5",
-  "gpt-image-2",
-  "gpt-image-2.5",
-  "gpt-image-2.5-flare",
-  "gpt-image-2.5-sunburst",
-]);
+// gpt-image-* ids are image_generation tool models, not Responses models: the request's
+// top-level `model` must be a Responses model from the account's backend-api/codex/models
+// catalog (gpt-image-* there 400s "model is not supported ... with a ChatGPT account").
+const CODEX_TOOL_IMAGE_MODEL_PREFIX = "gpt-image-";
+// Default orchestrator; env CODEX_IMAGE_MAIN_MODEL overrides it.
+const CODEX_IMAGE_MAIN_MODEL_DEFAULT = "gpt-6.1-sol";
+const CODEX_CATALOG_LISTED = "list";
 
 function decodeAccountId(idToken) {
   try {
@@ -35,9 +35,33 @@ function stripImageSuffix(model) {
   return model.endsWith(CODEX_MODEL_SUFFIX) ? model.slice(0, -CODEX_MODEL_SUFFIX.length) : model;
 }
 
-function resolveCodexImageModels(model) {
-  if (CODEX_TOOL_IMAGE_MODELS.has(model)) {
-    return { responsesModel: CODEX_IMAGES_MAIN_MODEL, toolModel: model };
+function resolveAccountId(creds) {
+  return creds?.providerSpecificData?.chatgptAccountId || decodeAccountId(creds?.idToken);
+}
+
+/**
+ * Responses model that drives the image_generation tool:
+ *   1. env CODEX_IMAGE_MAIN_MODEL (explicit pin, used as-is)
+ *   2. gpt-6.1-sol when the account's catalog has it (or the catalog is unavailable)
+ *   3. otherwise the highest-priority listed (visibility "list") model in the catalog
+ */
+export async function resolveCodexImageMainModel(creds) {
+  const pinned = process.env.CODEX_IMAGE_MAIN_MODEL?.trim();
+  if (pinned) return pinned;
+  const catalog = await getCodexModelCatalog({
+    accessToken: creds?.accessToken,
+    accountId: resolveAccountId(creds),
+  });
+  if (!catalog || catalog.some((m) => m.slug === CODEX_IMAGE_MAIN_MODEL_DEFAULT)) {
+    return CODEX_IMAGE_MAIN_MODEL_DEFAULT;
+  }
+  const listed = catalog.find((m) => m.visibility === CODEX_CATALOG_LISTED);
+  return listed?.slug || CODEX_IMAGE_MAIN_MODEL_DEFAULT;
+}
+
+async function resolveCodexImageModels(model, creds) {
+  if (model.startsWith(CODEX_TOOL_IMAGE_MODEL_PREFIX)) {
+    return { responsesModel: await resolveCodexImageMainModel(creds), toolModel: model };
   }
   return { responsesModel: stripImageSuffix(model), toolModel: null };
 }
@@ -163,7 +187,7 @@ export default {
   stream: true,
   buildUrl: () => CODEX_RESPONSES_URL,
   buildHeaders: (creds) => {
-    const accountId = creds?.providerSpecificData?.chatgptAccountId || decodeAccountId(creds?.idToken);
+    const accountId = resolveAccountId(creds);
     return {
       "accept": "text/event-stream, application/json",
       "authorization": `Bearer ${creds?.accessToken || ""}`,
@@ -176,13 +200,13 @@ export default {
       "x-client-request-id": randomUUID(),
     };
   },
-  buildBody: (model, body) => {
+  buildBody: async (model, body, creds) => {
     const refs = [];
     if (Array.isArray(body.images)) body.images.forEach((i) => { const u = toDataUrl(i); if (u) refs.push(u); });
     const single = toDataUrl(body.image);
     if (single) refs.push(single);
     const detail = body.image_detail || CODEX_REF_DETAIL;
-    const { responsesModel, toolModel } = resolveCodexImageModels(model);
+    const { responsesModel, toolModel } = await resolveCodexImageModels(model, creds);
     const imgTool = { type: "image_generation", output_format: (body.output_format || "png").toLowerCase() };
     if (toolModel) {
       imgTool.action = refs.length > 0 ? "edit" : "generate";
