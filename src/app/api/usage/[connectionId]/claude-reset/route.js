@@ -5,6 +5,7 @@ import { getProviderConnectionById } from "@/lib/localDb";
 import { consumeClaudeResetGrant } from "open-sse/services/usage.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { refreshAndUpdateCredentials } from "../route.js";
+import { clearQuotaLocks } from "@/sse/services/auth.js";
 
 // Spend one free Claude "limit reset" grant (irreversible)
 export async function POST(request, { params }) {
@@ -30,7 +31,10 @@ export async function POST(request, { params }) {
     ({ connection } = await refreshAndUpdateCredentials(connection, false, proxyOptions));
     const result = await consumeClaudeResetGrant(connection.accessToken, grantId, proxyOptions);
 
-    if (result.ok) return Response.json(result);
+    if (result.ok) {
+      await clearQuotaLocks(connection.id);
+      return Response.json(result);
+    }
     const status = result.status >= 400 && result.status < 500 ? result.status : 409;
     return Response.json({ ...result, message: result.message || `Reset not applied: ${result.reason || result.result || "unknown"}` }, { status });
   } catch (error) {

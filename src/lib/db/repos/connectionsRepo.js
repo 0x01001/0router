@@ -260,14 +260,27 @@ export async function createProviderConnection(data) {
 }
 
 // Critical: OAuth refresh token race — atomic merge inside transaction
-export async function updateProviderConnection(id, data) {
+// Inside the transaction: a modelLock_* in the patch never replaces a later stored expiry,
+// so concurrent 429s can't shorten a lock (e.g. a weekly lock overwritten by a 5h one).
+function keepLaterModelLocks(existing, patch) {
+  const out = { ...patch };
+  for (const [key, value] of Object.entries(patch)) {
+    if (!key.startsWith(MODEL_LOCK_PREFIX) || !value) continue;
+    const storedMs = existing?.[key] ? Date.parse(existing[key]) : NaN;
+    if (Number.isFinite(storedMs) && storedMs > Date.parse(value)) out[key] = existing[key];
+  }
+  return out;
+}
+
+export async function updateProviderConnection(id, data, { keepLaterLocks = false } = {}) {
   const db = await getAdapter();
   let result;
   db.transaction(() => {
     const row = db.get(`SELECT * FROM providerConnections WHERE id = ?`, [id]);
     if (!row) { result = null; return; }
     const existing = rowToConn(row);
-    const normalized = resetHealthStateOnActivation(existing, data);
+    let normalized = resetHealthStateOnActivation(existing, data);
+    if (keepLaterLocks) normalized = keepLaterModelLocks(existing, normalized);
     const merged = { ...existing, ...normalized, updatedAt: new Date().toISOString() };
     upsert(db, merged);
     if (data.priority !== undefined) reorderInTx(db, existing.provider);

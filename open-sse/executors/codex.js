@@ -404,7 +404,8 @@ export class CodexExecutor extends BaseExecutor {
             resetsAtMs = now + err.resets_in_seconds * 1000;
           }
           if (resetsAtMs) {
-            return { status: 429, message: err.message || bodyText, resetsAtMs };
+            // usage_limit_reached is the account's shared 5h/weekly quota → lock the whole account
+            return { status: 429, message: err.message || bodyText, resetsAtMs, lockAll: true };
           }
         }
       } catch { /* fall through to default */ }

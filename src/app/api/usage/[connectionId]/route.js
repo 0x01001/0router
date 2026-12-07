@@ -7,6 +7,7 @@ import { isUnrecoverableRefreshError } from "open-sse/services/tokenRefresh.js";
 import { getExecutor } from "open-sse/executors/index.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { USAGE_APIKEY_PROVIDERS } from "@/shared/constants/providers";
+import { syncQuotaLocks } from "@/sse/services/auth.js";
 
 // Detect auth-expired messages returned by usage providers instead of throwing
 const AUTH_EXPIRED_PATTERNS = ["expired", "authentication", "unauthorized", "401", "re-authorize"];
@@ -180,6 +181,7 @@ export async function GET(request, { params }) {
     }
 
     // Fetch usage from provider API
+    let fetchStartedAt = Date.now();
     let usage = await getUsageForProvider(connection, proxyOptions, { force });
 
     // If provider returned an auth-expired message instead of throwing,
@@ -188,11 +190,15 @@ export async function GET(request, { params }) {
       try {
         const retryResult = await refreshAndUpdateCredentials(connection, true, proxyOptions);
         connection = retryResult.connection;
+        fetchStartedAt = Date.now();
         usage = await getUsageForProvider(connection, proxyOptions, { force });
       } catch (retryError) {
         console.warn(`[Usage] ${connection.provider}: force refresh failed: ${retryError.message}`);
       }
     }
+
+    // Providers reset quotas early / move reset times: re-align the routing lock with live quota.
+    await syncQuotaLocks(connection, usage, { fetchStartedAt });
 
     return Response.json(usage);
   } catch (error) {

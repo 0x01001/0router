@@ -27,6 +27,21 @@ const oauthCooldown = new Map();
 // all funnel through here; without this each call hits Anthropic and triggers 429.
 const USAGE_CACHE_TTL_MS = 300000;
 const usageCache = new Map(); // token -> { promise } | { result, expiresAt }
+// Bumped on invalidate so a fetch already in flight can't write pre-invalidation data back.
+const cacheGeneration = new Map(); // token -> number
+
+// Drop cached quota for a token (after a 429 lock or a reset grant) so the next read is live.
+export function invalidateClaudeUsageCache(accessToken) {
+  if (!accessToken) return;
+  cacheGeneration.set(accessToken, (cacheGeneration.get(accessToken) || 0) + 1);
+  usageCache.delete(accessToken);
+  oauthCooldown.delete(accessToken);
+}
+
+// _meta lets callers tell a live read from a cached/stale one (quota lock sync relies on it).
+function withMeta(result, fetchedAt, isStale) {
+  return result && typeof result === "object" ? { ...result, _meta: { fetchedAt, isStale } } : result;
+}
 
 export async function getClaudeUsage(accessToken, proxyOptions = null, options = {}) {
   const force = options?.force === true;
@@ -40,8 +55,15 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
 
   const stale = (!force && accessToken && usageCache.get(accessToken)?.result) || null;
 
+  const generation = cacheGeneration.get(accessToken) || 0;
   const promise = (async () => {
-    const result = await fetchClaudeUsageRaw(accessToken, proxyOptions);
+    const fetchedAt = Date.now();
+    const result = withMeta(await fetchClaudeUsageRaw(accessToken, proxyOptions, { force }), fetchedAt, false);
+    if (accessToken && (cacheGeneration.get(accessToken) || 0) !== generation) {
+      // Invalidated mid-flight: hand the result to this caller only, never back into the cache.
+      if (usageCache.get(accessToken)?.promise === promise) usageCache.delete(accessToken);
+      return result;
+    }
     // Only cache real quota data, not soft-failure {message: ...} payloads
     if (accessToken && result?.quotas) {
       usageCache.set(accessToken, {
@@ -51,7 +73,7 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
       return result;
     }
     // Soft failure (429/error): prefer the last good read over a transient error
-    if (stale) return stale;
+    if (stale) return { ...stale, _meta: { ...stale._meta, isStale: true } };
     return result;
   })();
 
@@ -59,11 +81,11 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
   return promise;
 }
 
-async function fetchClaudeUsageRaw(accessToken, proxyOptions = null) {
+async function fetchClaudeUsageRaw(accessToken, proxyOptions = null, { force = false } = {}) {
   try {
-    // Skip OAuth usage call while this token is cooling down from a recent 429
+    // Skip OAuth usage call while this token is cooling down from a recent 429 (manual force bypasses)
     const cooldownUntil = oauthCooldown.get(accessToken);
-    if (cooldownUntil && Date.now() < cooldownUntil) {
+    if (!force && cooldownUntil && Date.now() < cooldownUntil) {
       return await getClaudeUsageLegacy(accessToken, proxyOptions);
     }
 
@@ -206,7 +228,7 @@ export async function consumeClaudeResetGrant(accessToken, grantId, proxyOptions
   }, proxyOptions);
   const data = await res.json().catch(() => null);
 
-  usageCache.delete(accessToken); // next read must show refilled limits
+  invalidateClaudeUsageCache(accessToken); // next read must show refilled limits
   return {
     ok: res.ok && data?.result === "reset",
     status: res.status,

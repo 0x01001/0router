@@ -66,9 +66,62 @@ const REFRESH_GRANTS = Object.fromEntries(
     })
 );
 
+const CLAUDE_UNIFIED_RL = "anthropic-ratelimit-unified";
+
+// Anthropic sends Unix epoch seconds; accept ms too. Only future instants count.
+function futureResetMs(raw, now) {
+  const v = Number(raw);
+  if (!raw || !Number.isFinite(v) || v <= 0) return null;
+  const ms = v > 1e12 ? v : v * 1000;
+  return ms > now ? ms : null;
+}
+
+/**
+ * Claude OAuth 429 → { resetsAtMs, lockAll } from anthropic-ratelimit-unified-* headers, or null.
+ * The 5h/7d windows are account-wide; a model-scoped claim (seven_day_opus…) locks only that model.
+ * overage-status is ignored on purpose: it reads "rejected" even on HTTP 200 when overage is off.
+ */
+export function parseClaudeQuotaReset(headers, now = Date.now()) {
+  const get = (suffix) => headers.get(`${CLAUDE_UNIFIED_RL}${suffix}`);
+  const unifiedReset = futureResetMs(get("-reset"), now);
+
+  const rejectedWindows = ["5h", "7d"].filter((w) => get(`-${w}-status`) === "rejected");
+  if (rejectedWindows.length) {
+    // Latest reset wins: reopening at the 5h reset while 7d is still exhausted would just 429 again.
+    const resets = rejectedWindows.map((w) => futureResetMs(get(`-${w}-reset`), now) ?? unifiedReset).filter(Boolean);
+    return resets.length ? { resetsAtMs: Math.max(...resets), lockAll: true } : null;
+  }
+
+  if (get("-status") === "rejected" && unifiedReset) {
+    const claim = get("-representative-claim");
+    return { resetsAtMs: unifiedReset, lockAll: claim === "five_hour" || claim === "seven_day" };
+  }
+  return null;
+}
+
+function claudeErrorMessage(bodyText) {
+  try {
+    return JSON.parse(bodyText)?.error?.message || bodyText;
+  } catch {
+    return bodyText;
+  }
+}
+
 export class DefaultExecutor extends BaseExecutor {
   constructor(provider) {
     super(provider, PROVIDERS[provider] || PROVIDERS.openai);
+  }
+
+  // Claude OAuth (Claude Code) only — the anthropic API-key provider has different headers.
+  parseError(response, bodyText) {
+    if (this.provider === "claude" && response?.status === 429 && typeof response?.headers?.get === "function") {
+      const rl = {};
+      response.headers.forEach?.((value, key) => { if (key.startsWith("anthropic-ratelimit-")) rl[key] = value; });
+      console.info(`[claude] 429 ratelimit headers: ${JSON.stringify(rl)}`);
+      const quota = parseClaudeQuotaReset(response.headers);
+      if (quota) return { status: 429, message: claudeErrorMessage(bodyText) || "Rate limit exceeded", ...quota };
+    }
+    return super.parseError(response, bodyText);
   }
 
   transformRequest(model, body) {

@@ -50,6 +50,7 @@ logs/*
 source/*
 .cursor/*
 docs/*
+!docs/plan
 !docs/ARCHITECTURE.md
 test/*
 open-sse/test/*

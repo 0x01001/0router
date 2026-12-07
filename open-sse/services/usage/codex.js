@@ -135,6 +135,8 @@ export async function getCodexUsage(accessToken, proxyOptions = null) {
       reviewLimitReached: getCodexRateLimitBody(reviewRateLimit)?.limit_reached || false,
       sparkLimitReached: getCodexRateLimitBody(sparkRateLimit)?.limit_reached || false,
       resetCredits: { availableCount: availableResetCredits },
+      // Paid credits keep Codex usable past the rate-limit windows (quota lock sync reads this).
+      credits: data.credits && typeof data.credits === "object" ? data.credits : null,
       quotas,
     };
   } catch (error) {

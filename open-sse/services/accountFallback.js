@@ -133,10 +133,10 @@ export function getModelLockKey(model) {
  * Reads flat field `modelLock_${model}` (or `modelLock___all` when model=null).
  */
 export function isModelLockActive(connection, model) {
-  const key = getModelLockKey(model);
-  const expiry = connection[key] || connection[MODEL_LOCK_ALL];
-  if (!expiry) return false;
-  return new Date(expiry).getTime() > Date.now();
+  // Check each key on its own: an expired per-model lock must not mask an active account lock.
+  const now = Date.now();
+  return [connection[getModelLockKey(model)], connection[MODEL_LOCK_ALL]]
+    .some((expiry) => expiry && new Date(expiry).getTime() > now);
 }
 
 /**
