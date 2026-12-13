@@ -27,7 +27,10 @@ function Write-Step {
 function Ensure-BuildDependencies {
   $nextBin = Join-Path $RootDir "node_modules\next"
   $esbuildBin = Join-Path $CliDir "node_modules\esbuild"
-  if ((Test-Path $nextBin) -and (Test-Path $esbuildBin)) { return }
+  # npm ls fails when a declared dependency is missing or out of range (e.g. new deps after git pull)
+  $rootOk = (Test-Path $nextBin) -and $(npm --prefix $RootDir ls --depth=0 *> $null; $LASTEXITCODE -eq 0)
+  $cliOk = Test-Path $esbuildBin
+  if ($rootOk -and $cliOk) { return }
 
   $autoInstall = if ($env:AUTO_INSTALL_DEPS -eq "0") { $false } else { $true }
   if (-not $autoInstall) {
@@ -37,8 +40,8 @@ function Ensure-BuildDependencies {
   Write-Step "Installing missing build dependencies..."
   Push-Location $RootDir
   try {
-    if (-not (Test-Path $nextBin)) { npm install; if ($LASTEXITCODE -ne 0) { throw "npm install failed" } }
-    if (-not (Test-Path $esbuildBin)) { npm --prefix cli install; if ($LASTEXITCODE -ne 0) { throw "npm --prefix cli install failed" } }
+    if (-not $rootOk) { npm install; if ($LASTEXITCODE -ne 0) { throw "npm install failed" } }
+    if (-not $cliOk) { npm --prefix cli install; if ($LASTEXITCODE -ne 0) { throw "npm --prefix cli install failed" } }
   } finally {
     Pop-Location
   }

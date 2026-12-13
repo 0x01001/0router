@@ -228,7 +228,8 @@ ensure_build_dependencies() {
   local root_missing=0
   local cli_missing=0
 
-  [[ -x "$ROOT_DIR/node_modules/.bin/next" ]] || root_missing=1
+  # npm ls fails when a declared dependency is missing or out of range (e.g. new deps after git pull)
+  [[ -x "$ROOT_DIR/node_modules/.bin/next" ]] && npm --prefix "$ROOT_DIR" ls --depth=0 >/dev/null 2>&1 || root_missing=1
   [[ -x "$ROOT_DIR/cli/node_modules/.bin/esbuild" ]] || cli_missing=1
 
   if [[ "$root_missing" -eq 0 && "$cli_missing" -eq 0 ]]; then
