@@ -15,10 +15,10 @@ endif
 # "/.9router" that Node resolves against the CURRENT DRIVE (e.g. D:\.9router)
 # and leak into every child process via `export`. The PowerShell scripts
 # resolve their own Windows defaults (%APPDATA%\9router, npm root -g, node).
+# INSTALL_DIR / NODE_BIN are auto-detected by scripts/lib/launcher.sh
+# (`npm root -g`/9router, node on PATH) so Homebrew/nvm macOS installs work.
 ifneq ($(OS),Windows_NT)
-INSTALL_DIR ?= $(HOME)/.local/lib/node_modules/9router
 DATA_DIR ?= $(HOME)/.9router
-NODE_BIN ?= $(HOME)/.hermes/node/bin/node
 endif
 PORT ?= 20128
 RUN_TESTS ?= 1

@@ -41,6 +41,10 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent $ScriptDir
 $SourceApp = Join-Path $RootDir "cli\app"
 $SourceCli = Join-Path $RootDir "cli\cli.js"
+# Launcher files cli.js requires at runtime. Shipping only cli.js left the
+# installed src/ stale and crashed startup with MODULE_NOT_FOUND.
+$LauncherDirs = @("src", "hooks")
+$LauncherFiles = @("package.json")
 $DataDir = Join-Path $env:USERPROFILE ".9router"
 
 . (Join-Path $ScriptDir "local-release-version.ps1")
@@ -210,6 +214,32 @@ function Start-9Router {
     -WindowStyle Hidden | Out-Null
 }
 
+function Install-LauncherDependencies {
+  param([string]$InstallRoot)
+
+  # cli/package.json carries local-only specs (e.g. "9router-app": "file:..")
+  # that would resolve against the global npm dir; drop them before installing.
+  $pkgPath = Join-Path $InstallRoot "package.json"
+  $prepareJs = Join-Path $ScriptDir "prepare-launcher-package.cjs"
+  $dropped = & node $prepareJs $pkgPath
+  if ($LASTEXITCODE -ne 0) { throw "Failed to prepare $pkgPath for dependency install" }
+  if ($dropped) { Write-Step "Skipping local-only dependencies: $dropped" }
+
+  Write-Step "Installing missing launcher dependencies (npm install --omit=dev)"
+  Push-Location $InstallRoot
+  try {
+    & npm install --omit=dev --ignore-scripts --no-audit --no-fund --no-package-lock --loglevel=error
+    $code = $LASTEXITCODE
+  } finally {
+    Pop-Location
+  }
+  if ($code -ne 0) {
+    Write-Warning "npm install exited with $code; continuing with existing node_modules (health check will verify startup)"
+  } else {
+    Write-Step "Launcher dependencies are up to date"
+  }
+}
+
 function Test-Health {
   param([int]$ListenPort, [int]$TimeoutSec = $HealthTimeout)
 
@@ -277,6 +307,12 @@ Port $Port listeners: $(if ($portLeft.Count) { $portLeft -join ', ' } else { 'no
 Write-Step "Backing up installed bundle to $backupDir"
 Copy-Item -Path $InstalledApp -Destination (Join-Path $backupDir "app") -Recurse -Force
 Copy-Item -Path $InstalledCli -Destination (Join-Path $backupDir "cli.js") -Force
+foreach ($name in ($LauncherDirs + $LauncherFiles)) {
+  $installedItem = Join-Path $InstallDir $name
+  if (Test-Path -LiteralPath $installedItem) {
+    Copy-Item -Path $installedItem -Destination (Join-Path $backupDir $name) -Recurse -Force
+  }
+}
 
 # Keep the local release marker across a plain deploy so the patch counter is
 # not reset (release passes -ReleaseMetadata and rewrites it below).
@@ -291,6 +327,23 @@ if ($savedMarker -and -not $ReleaseMetadata) {
   Write-Step "Preserved local release marker (patch counter unchanged; run 'make deploy' to bump it)"
 }
 Copy-Item -Path $SourceCli -Destination $InstalledCli -Force
+$SourceCliRoot = Split-Path -Parent $SourceCli
+foreach ($dir in $LauncherDirs) {
+  $src = Join-Path $SourceCliRoot $dir
+  $dst = Join-Path $InstallDir $dir
+  if (-not (Test-Path -LiteralPath $src)) { throw "Missing launcher directory: $src" }
+  if (Test-Path -LiteralPath $dst) { Remove-Item -Path $dst -Recurse -Force }
+  Copy-Item -Path $src -Destination $dst -Recurse -Force
+}
+foreach ($file in $LauncherFiles) {
+  Copy-Item -Path (Join-Path $SourceCliRoot $file) -Destination (Join-Path $InstallDir $file) -Force
+}
+Write-Step "Synced launcher: cli.js, $(($LauncherDirs + $LauncherFiles) -join ', ')"
+if ($env:SKIP_DEPS -eq "1") {
+  Write-Step "SKIP_DEPS=1: not installing launcher dependencies"
+} else {
+  Install-LauncherDependencies -InstallRoot $InstallDir
+}
 
 if ($wasRunning) {
   Start-9Router -InstallRoot $InstallDir -CliPath $InstalledCli -ListenPort $Port

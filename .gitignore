@@ -68,6 +68,8 @@ package-lock.json
 .github/instructions/codacy.instructions.md
 README1.md
 deploy*.sh
+# Makefile's macOS/Linux `make deploy-only` script must be tracked.
+!scripts/deploy-local.sh
 ecosystem.config.*
 
 scripts/agSniffer/*

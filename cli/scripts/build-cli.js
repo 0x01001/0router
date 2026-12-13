@@ -372,9 +372,13 @@ function buildCliPackage() {
   console.log(`📁 Output: ${cliAppDir}`);
 
   try {
-    const { execSync: exec } = require("child_process");
-    const size = exec(`du -sh "${cliAppDir}"`, { encoding: "utf8" }).trim();
-    console.log(`📊 Package size: ${size.split("\t")[0]}`);
+    // Pure-JS size (no `du`: missing on Windows and its stderr leaked).
+    const dirSize = (dir) => fs.readdirSync(dir, { withFileTypes: true }).reduce((total, entry) => {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) return total + dirSize(full);
+      return entry.isFile() ? total + fs.statSync(full).size : total;
+    }, 0);
+    console.log(`📊 Package size: ${(dirSize(cliAppDir) / 1024 / 1024).toFixed(1)}M`);
   } catch (e) {
     // Silent fail on size check
   }

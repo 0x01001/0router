@@ -2,10 +2,14 @@
 set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/lib/node_modules/9router}"
+# shellcheck source=lib/launcher.sh
+source "$ROOT_DIR/scripts/lib/launcher.sh"
+# Auto-detect (env -> `npm root -g`/9router -> ~/.local/...) so Homebrew/nvm
+# installs on macOS work without INSTALL_DIR/NODE_BIN overrides.
+INSTALL_DIR="$(resolve_install_dir)" || INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/lib/node_modules/9router}"
 DATA_DIR="${DATA_DIR:-$HOME/.9router}"
 PORT="${PORT:-20128}"
-NODE_BIN="${NODE_BIN:-$HOME/.hermes/node/bin/node}"
+NODE_BIN="$(resolve_node_bin)" || NODE_BIN="${NODE_BIN:-}"
 RUN_TESTS="${RUN_TESTS:-1}"
 AUTO_INSTALL_DEPS="${AUTO_INSTALL_DEPS:-1}"
 REQUIRE_CURSOR_CONTENT="${REQUIRE_CURSOR_CONTENT:-0}"
@@ -45,7 +49,8 @@ Build and deploy the local 9Router CLI server bundle. The script preserves
 and automatically rolls back if the new server fails its health checks.
 
 Environment overrides:
-  INSTALL_DIR, DATA_DIR, PORT, NODE_BIN
+  INSTALL_DIR, DATA_DIR, PORT, NODE_BIN   (INSTALL_DIR/NODE_BIN auto-detected)
+  SKIP_DEPS=1   (don't npm install the launcher's runtime dependencies)
   RUN_TESTS=0|1
   AUTO_INSTALL_DEPS=0|1
   REQUIRE_CURSOR_CONTENT=0|1
@@ -133,13 +138,6 @@ commit_release_metadata() {
   local marker="$INSTALLED_APP/$LOCAL_RELEASE_FILE_NAME"
   printf '{\n  "version": "%s",\n  "patchNumber": %s,\n  "displayVersion": "%s",\n  "releasedAt": "%s"\n}\n' \
     "$BASE_VERSION" "$NEXT_PATCH_NUMBER" "$DISPLAY_VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$marker"
-}
-
-install_cli_launcher() {
-  local staged_cli="$INSTALL_DIR/cli.js.release-new"
-  cp -p -- "$SOURCE_CLI" "$staged_cli"
-  mv -f -- "$staged_cli" "$CLI_JS"
-  CLI_UPDATED=1
 }
 
 port_listener_pids() {
@@ -367,11 +365,6 @@ rollback() {
 
   log "Release failed after bundle swap; rolling back"
 
-  if [[ "$CLI_UPDATED" -eq 1 && -f "$BACKUP_DIR/cli.js" ]]; then
-    cp -p -- "$BACKUP_DIR/cli.js" "$CLI_JS"
-    CLI_UPDATED=0
-  fi
-
   local pids pid
   pids="$(cli_pids)"
   if [[ -n "$pids" ]]; then
@@ -379,6 +372,12 @@ rollback() {
       [[ -n "$pid" ]] && kill -TERM "$pid" 2>/dev/null || true
     done <<< "$pids"
     wait_for_port_free || true
+  fi
+
+  if [[ "$CLI_UPDATED" -eq 1 ]]; then
+    log "Restoring previous launcher (cli.js, src, hooks, package.json, node_modules)"
+    restore_launcher "$BACKUP_DIR" "$INSTALL_DIR" || log "ERROR: launcher restore failed; backup at $BACKUP_DIR/launcher"
+    CLI_UPDATED=0
   fi
 
   FAILED_APP="$INSTALL_DIR/app.failed-$STAMP"
@@ -455,6 +454,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 [release] Data directory:   $DATA_DIR (preserved)
 [release] Port:             $PORT
 [release] Node:             $NODE_BIN
+[release] Launcher sync:    $LAUNCHER_ITEMS (+ npm deps unless SKIP_DEPS=1)
 [release] Run tests:        $RUN_TESTS
 [release] Auto-install deps: $AUTO_INSTALL_DEPS
 [release] Strict Cursor:    $REQUIRE_CURSOR_CONTENT
@@ -511,6 +511,15 @@ cp -- "$INSTALL_DIR/package.json" "$BACKUP_DIR/package.json"
 cp -- "$CLI_JS" "$BACKUP_DIR/cli.js"
 printf '%s\n' "$OLD_CLI_COMMAND" > "$BACKUP_DIR/previous-command.txt"
 
+# Ship the launcher before starting so the health check exercises the new
+# cli.js + src/ + hooks/ + deps, not the previous launcher.
+log "Backing up launcher (cli.js, src, hooks, package.json, node_modules)"
+backup_launcher "$INSTALL_DIR" "$BACKUP_DIR"
+CLI_UPDATED=1
+sync_launcher "$ROOT_DIR/cli" "$INSTALL_DIR"
+log "Synced launcher: $LAUNCHER_ITEMS"
+install_launcher_deps "$INSTALL_DIR" "$NODE_BIN" 2>&1 | sed 's/^/[release] /'
+
 start_cli
 if ! wait_for_health; then
   fail "New server did not return HTTP 200 from /v1/models within ${HEALTH_TIMEOUT}s"
@@ -518,14 +527,13 @@ fi
 log "Server health check passed"
 
 if ! curl --silent --show-error --max-time 10 "http://127.0.0.1:$PORT/v1/models" | \
-  node -e "let s='';process.stdin.on('data',d=>s+=d);process.stdin.on('end',()=>{try{const j=JSON.parse(s);const ok=(j.data||[]).some(x=>x.id==='cu/default');process.exit(ok?0:1)}catch{process.exit(1)}})"; then
+  "$NODE_BIN" -e "let s='';process.stdin.on('data',d=>s+=d);process.stdin.on('end',()=>{try{const j=JSON.parse(s);const ok=(j.data||[]).some(x=>x.id==='cu/default');process.exit(ok?0:1)}catch{process.exit(1)}})"; then
   fail "Model catalog does not expose cu/default"
 fi
 log "Model catalog exposes cu/default"
 
 strict_cursor_probe
 
-install_cli_launcher
 commit_release_metadata
 RELEASE_OK=1
 trap - ERR INT TERM EXIT
