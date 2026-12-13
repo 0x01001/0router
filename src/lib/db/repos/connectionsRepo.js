@@ -272,13 +272,15 @@ function keepLaterModelLocks(existing, patch) {
   return out;
 }
 
-export async function updateProviderConnection(id, data, { keepLaterLocks = false } = {}) {
+export async function updateProviderConnection(id, data, { keepLaterLocks = false, ifCurrent } = {}) {
   const db = await getAdapter();
   let result;
   db.transaction(() => {
     const row = db.get(`SELECT * FROM providerConnections WHERE id = ?`, [id]);
     if (!row) { result = null; return; }
     const existing = rowToConn(row);
+    // Check before activation can erase locks written since the caller read this row.
+    if (ifCurrent && !ifCurrent(existing)) { result = null; return; }
     let normalized = resetHealthStateOnActivation(existing, data);
     if (keepLaterLocks) normalized = keepLaterModelLocks(existing, normalized);
     const merged = { ...existing, ...normalized, updatedAt: new Date().toISOString() };

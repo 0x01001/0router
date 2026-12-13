@@ -1,11 +1,13 @@
 import { getProviderConnections, getProviderConnectionById, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
-import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil, MODEL_LOCK_PREFIX, MODEL_LOCK_ALL } from "open-sse/services/accountFallback.js";
-import { isCodexReviewModel } from "open-sse/config/providerModels.js";
+import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil, buildClearModelLocksUpdate, MODEL_LOCK_PREFIX, MODEL_LOCK_ALL } from "open-sse/services/accountFallback.js";
 import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 import { invalidateClaudeUsageCache } from "open-sse/services/usage/claude.js";
+import { getAzureDeploymentPool } from "open-sse/providers/azureDeployment.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
-import { getAntigravityQuotaCache } from "./antigravityQuota.js";
+import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
+import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
+import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
 import * as log from "../utils/logger.js";
 
 // Quota providers whose reported reset time is trusted instead of the 30-minute cap.
@@ -13,6 +15,12 @@ const UNCAPPED_RESET_PROVIDERS = new Set(["antigravity", "codex", "claude"]);
 // Safety ceiling against a wrong unit (ms vs s) from upstream: longest real window is weekly,
 // plus 1 day of slack so a reset a few minutes past 7d isn't cut short.
 const MAX_UNCAPPED_RESET_MS = 8 * 24 * 60 * 60 * 1000;
+
+// Providers whose usage endpoint can prove an upstream rate limit was reset early.
+const RATE_LIMIT_RECOVERY = {
+  codex: recoverCodexRateLimitLocks,
+  claude: recoverClaudeRateLimitLocks,
+};
 
 // Mutex to prevent race conditions during account selection
 let selectionMutex = Promise.resolve();
@@ -32,14 +40,38 @@ function githubMonthlyResetMs(status, errorText, provider) {
  * @param {string} provider - Provider name
  * @param {Set<string>|string|null} excludeConnectionIds - Connection ID(s) to exclude (for retry with next account)
  * @param {string|null} model - Model name for per-model rate limit filtering
+ * @param {object} options - Optional connection selection constraints
+ * @param {string} [options.authType] - Require connections of the given authentication type
  */
 export async function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
+  const credentials = await selectProviderCredentials(provider, excludeConnectionIds, model, options);
+  const providerId = resolveProviderId(provider);
+  const recoverRateLimitLocks = RATE_LIMIT_RECOVERY[providerId];
+  if (!recoverRateLimitLocks) return credentials;
+
+  // A Codex or Claude usage limit can be reset outside 9router (for example a
+  // reset credit/grant consumed in the vendor app). The model lock only stores
+  // the old reset deadline, so ask the live usage endpoint whether it still holds.
+  // While another account serves the request, probe the locked ones in the
+  // background (throttled per connection) so a reset is picked up without delay.
+  if (!credentials?.allRateLimited) {
+    recoverRateLimitLocks(providerId, model);
+    return credentials;
+  }
+
+  // Every account is locked: wait for the probe, then select again.
+  if (!await recoverRateLimitLocks(providerId, model)) return credentials;
+  return selectProviderCredentials(provider, excludeConnectionIds, model, options);
+}
+
+async function selectProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
   // Normalize to Set for consistent handling
   const excludeSet = excludeConnectionIds instanceof Set
     ? excludeConnectionIds
     : (excludeConnectionIds ? new Set([excludeConnectionIds]) : new Set());
   const preferredConnectionId = options?.preferredConnectionId || null;
   const requestedModel = options?.requestedModel || model;
+  const requiredAuthType = options?.authType;
   // Acquire mutex to prevent race conditions
   const currentMutex = selectionMutex;
   let resolveMutex;
@@ -74,11 +106,15 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
           connectionNoProxy: resolvedProxy.connectionNoProxy,
           connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
           vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
+          strictProxy: resolvedProxy.strictProxy === true,
         },
       };
     }
 
-    const connections = await getProviderConnections({ provider: providerId, isActive: true });
+    const activeConnections = await getProviderConnections({ provider: providerId, isActive: true });
+    const connections = requiredAuthType
+      ? activeConnections.filter((connection) => connection.authType === requiredAuthType)
+      : activeConnections;
     log.debug("AUTH", `${provider} | total connections: ${connections.length}, excludeIds: ${excludeSet.size > 0 ? [...excludeSet].join(",") : "none"}, model: ${model || "any"}`);
 
     if (connections.length === 0) {
@@ -89,16 +125,25 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     // Antigravity quota cache is lazy: only populated after that account returns 409/429.
     const isAntigravity = providerId === "antigravity";
     const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
+    const isAzureDeployment = providerId === "azure" && model;
+    const azurePoolOwnsModel = isAzureDeployment && connections.some((conn) =>
+      getAzureDeploymentPool(conn.providerSpecificData).includes(model));
 
     // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
     const availableConnections = connections.filter(c => {
       if (excludeSet.has(c.id)) return false;
       if (isModelLockActive(c, model)) return false;
+      if (isAzureDeployment) {
+        const data = c.providerSpecificData;
+        if (data?.deploymentMode === "pool" && !getAzureDeploymentPool(data).includes(model)) return false;
+        if (data?.deploymentMode !== "pool" && azurePoolOwnsModel && data?.deployment !== model) return false;
+      }
       const enabled = c.providerSpecificData?.enabledModels;
       if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
       // Antigravity: skip if live quota exhausted for this model
       if (isAntigravity && model && antigravityQuotaCache) {
-        const quota = antigravityQuotaCache.get(c.id)?.[model];
+        const connQuotas = antigravityQuotaCache.get(c.id);
+        const quota = getAntigravityModelQuota(connQuotas, model) || connQuotas?.[model];
         if (quota && quota.remainingPercentage <= 0 && quota.resetAt && new Date(quota.resetAt).getTime() > Date.now()) {
           const account = c.id?.slice(0, 8) || "unknown";
           log.info("AG_QUOTA", `${account} | CACHE_BLOCK ${model} — skip upstream until ${quota.resetAt}`);
@@ -124,7 +169,9 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
       if (isAntigravity && model && antigravityQuotaCache) {
         connections.forEach((c) => {
-          const resetAt = antigravityQuotaCache.get(c.id)?.[model]?.resetAt;
+          const connQuotas = antigravityQuotaCache.get(c.id);
+          const quota = getAntigravityModelQuota(connQuotas, model) || connQuotas?.[model];
+          const resetAt = quota?.resetAt;
           if (resetAt && new Date(resetAt).getTime() > Date.now()) expiries.push(resetAt);
         });
       }
@@ -224,8 +271,12 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         connectionNoProxy: resolvedProxy.connectionNoProxy,
         connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
         vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
+        strictProxy: resolvedProxy.strictProxy === true,
       },
       connectionId: connection.id,
+      // Eligible accounts left for this request. Executors use it to tell whether an
+      // in-stream overload can still fail over to another account.
+      availableAccountCount: availableConnections.length,
       // Include current status for optimization check
       testStatus: connection.testStatus,
       lastError: connection.lastError,
@@ -308,161 +359,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   return { shouldFallback: true, cooldownMs };
 }
 
-// ── Quota page → lock sync ──────────────────────────────────────────────────
-const QUOTA_SYNC_PROVIDERS = new Set(["codex", "claude"]);
-// Claude "weekly <name> (7d)" rows that are product buckets, not models.
-const CLAUDE_NON_MODEL_BUCKETS = new Set(["oauth_apps", "oauth apps", "cowork", "overage_included", "overage included", "omelette"]);
-
-// Codex credits (paid top-up) keep serving after the 5h/weekly quota runs out.
-// Shape from the Codex usage API: { has_credits, unlimited, balance } (balance is a decimal string).
-function codexCreditsAvailable(credits) {
-  if (!credits || typeof credits !== "object") return false;
-  if (credits.unlimited === true) return true;
-  if (credits.has_credits !== true) return false;
-  const balance = Number(credits.balance);
-  return !(Number.isFinite(balance) && balance <= 0);
-}
-
-// Claude Extra Usage (paid overage) keeps serving after the 5h/weekly quota runs out.
-function claudeExtraUsageAvailable(extra) {
-  if (!extra || extra.is_enabled !== true) return false;
-  if (Number.isFinite(extra.utilization) && extra.utilization >= 100) return false;
-  if (Number.isFinite(extra.monthly_limit) && Number.isFinite(extra.used_credits) && extra.used_credits >= extra.monthly_limit) return false;
-  return true;
-}
-
-function summarizeWindows(windows, now, limitReached = false) {
-  const valid = windows.filter((w) => w && typeof w === "object" && Number.isFinite(w.remaining));
-  const exhausted = valid.filter((w) => w.remaining <= 0);
-  const resets = exhausted.map((w) => Date.parse(w.resetAt)).filter((t) => Number.isFinite(t) && t > now);
-  return {
-    hasData: valid.length > 0,
-    isExhausted: exhausted.length > 0 || limitReached === true,
-    maxFutureResetAt: resets.length ? Math.max(...resets) : null,
-  };
-}
-
-// [{ summary, keys, canCreate }] — which lock keys each quota scope governs.
-function quotaScopes(providerId, usage, fresh, now) {
-  const q = usage.quotas;
-  const lockedModels = Object.keys(fresh).filter((k) => k.startsWith(MODEL_LOCK_PREFIX) && k !== MODEL_LOCK_ALL && fresh[k]);
-  const modelOf = (key) => key.slice(MODEL_LOCK_PREFIX.length);
-
-  if (providerId === "codex") {
-    return [
-      // With credits left the account still serves requests: only an upstream 429 may lock it.
-      {
-        summary: summarizeWindows([q.session, q.weekly], now, usage.limitReached),
-        keys: [MODEL_LOCK_ALL],
-        canCreate: !codexCreditsAvailable(usage.credits),
-      },
-      {
-        summary: summarizeWindows([q.review_session, q.review_weekly], now, usage.reviewLimitReached),
-        keys: lockedModels.filter((k) => isCodexReviewModel(modelOf(k))),
-        canCreate: false,
-      },
-    ];
-  }
-
-  // With Extra Usage left the account still serves requests: only an upstream 429 may lock it.
-  const scopes = [{
-    summary: summarizeWindows([q["session (5h)"], q["weekly (7d)"]], now),
-    keys: [MODEL_LOCK_ALL],
-    canCreate: !claudeExtraUsageAvailable(usage.extraUsage),
-  }];
-  for (const [label, window] of Object.entries(q)) {
-    const name = label.match(/^weekly (.+) \(7d\)$/)?.[1]?.trim().toLowerCase();
-    if (!name || CLAUDE_NON_MODEL_BUCKETS.has(name)) continue;
-    const needle = name.replace(/\s+/g, "-");
-    scopes.push({
-      summary: summarizeWindows([window], now),
-      keys: lockedModels.filter((k) => modelOf(k).toLowerCase().includes(needle)),
-      canCreate: false,
-    });
-  }
-  return scopes;
-}
-
-/**
- * Re-align quota locks with a live quota read (quota page load / refresh).
- * Providers can reset early or move the reset time, so the lock follows the quota:
- * exhausted → lock until the latest reset; available again → drop the 429 lock.
- * Never touches non-429 locks, never reopens from stale data. Errors are swallowed.
- */
-export async function syncQuotaLocks(connection, usage, { fetchStartedAt } = {}) {
-  try {
-    const providerId = resolveProviderId(connection?.provider);
-    if (!QUOTA_SYNC_PROVIDERS.has(providerId) || !connection?.id) return;
-    const quotas = usage?.quotas;
-    if (!quotas || typeof quotas !== "object" || Array.isArray(quotas) || Object.keys(quotas).length === 0) return;
-    // Claude legacy fallback returns raw org JSON under quotas — not quota windows.
-    if (providerId === "claude" && usage.plan !== "Claude Code") return;
-
-    // Re-read: a chat request may have locked the account while the usage fetch was in flight.
-    const fresh = await getProviderConnectionById(connection.id);
-    if (!fresh) return;
-    if (fresh.errorCode != null && Number(fresh.errorCode) !== 429) return;
-
-    const now = Date.now();
-    const fetchedAt = usage?._meta?.fetchedAt ?? fetchStartedAt ?? now;
-    // A read started before a manual quota reset describes the pre-reset quota: ignore it entirely.
-    const quotaResetAtMs = fresh.quotaResetAt ? Date.parse(fresh.quotaResetAt) : NaN;
-    if (Number.isFinite(quotaResetAtMs) && fetchedAt < quotaResetAtMs) return;
-    const lastErrorAtMs = fresh.lastErrorAt ? Date.parse(fresh.lastErrorAt) : NaN;
-    const canClearOrShorten = !usage?._meta?.isStale && (!Number.isFinite(lastErrorAtMs) || fetchedAt >= lastErrorAtMs);
-    const is429 = Number(fresh.errorCode) === 429;
-    const activeMs = (key) => {
-      const t = fresh[key] ? Date.parse(fresh[key]) : NaN;
-      return Number.isFinite(t) && t > now ? t : null;
-    };
-
-    const patch = {};
-    let locked = false;
-    let cleared = false;
-    for (const { summary, keys, canCreate } of quotaScopes(providerId, usage, fresh, now)) {
-      for (const key of keys) {
-        const current = activeMs(key);
-        if (summary.isExhausted && summary.maxFutureResetAt) {
-          if (!current && !canCreate) continue;
-          if (current && current > summary.maxFutureResetAt && !canClearOrShorten) continue;
-          if (current === summary.maxFutureResetAt) continue;
-          patch[key] = new Date(summary.maxFutureResetAt).toISOString();
-          locked = true;
-        } else if (summary.hasData && !summary.isExhausted && canClearOrShorten && current && is429) {
-          patch[key] = null;
-          cleared = true;
-        }
-      }
-    }
-
-    // Drop expired lock keys in the same write.
-    for (const key of Object.keys(fresh)) {
-      if (key.startsWith(MODEL_LOCK_PREFIX) && fresh[key] && !(key in patch) && !activeMs(key)) {
-        patch[key] = null;
-        cleared = true;
-      }
-    }
-
-    if (locked) {
-      Object.assign(patch, {
-        testStatus: "unavailable",
-        errorCode: 429,
-        lastError: fresh.lastError || "Quota exhausted",
-        lastErrorAt: fresh.lastErrorAt || new Date(now).toISOString(),
-      });
-    } else if (cleared && is429) {
-      const stillActive = Object.keys(fresh).some((k) => k.startsWith(MODEL_LOCK_PREFIX) && !(k in patch) && activeMs(k));
-      // testStatus "active" wipes every modelLock_* in the repo, so only when none remain.
-      if (!stillActive) Object.assign(patch, { testStatus: "active", lastError: null, errorCode: null, lastErrorAt: null, backoffLevel: 0 });
-    }
-
-    if (Object.keys(patch).length === 0) return;
-    await updateProviderConnection(connection.id, patch);
-    log.info("AUTH", `${fresh.displayName || fresh.name || fresh.email || connection.id.slice(0, 8)} quota sync → ${JSON.stringify(patch)}`);
-  } catch (error) {
-    log.warn("AUTH", `quota lock sync failed: ${error.message}`);
-  }
-}
+export { syncQuotaLocks, QUOTA_SYNC_PROVIDERS } from "./quotaLocks.js";
 
 /**
  * After a successful manual quota reset (Claude grant / Codex credit), reopen 429 quota locks
@@ -475,8 +372,8 @@ export async function clearQuotaLocks(connectionId) {
     if (!fresh) return;
     // Reset marker: usage reads started before it must not re-create the lock (see syncQuotaLocks).
     const patch = { quotaResetAt: new Date().toISOString() };
-    // testStatus "active" makes the repo clear every modelLock_* and the error fields.
-    if (Number(fresh.errorCode) === 429) patch.testStatus = "active";
+    // testStatus "active" makes the repo clear the error fields; null the stored locks explicitly too.
+    if (Number(fresh.errorCode) === 429) Object.assign(patch, { testStatus: "active", ...buildClearModelLocksUpdate(fresh) });
     await updateProviderConnection(connectionId, patch);
   } catch (error) {
     log.warn("AUTH", `quota lock clear failed: ${error.message}`);
@@ -531,6 +428,73 @@ export async function clearAccountError(connectionId, currentConnection, model =
   }
 
   await updateProviderConnection(connectionId, clearObj);
+}
+
+const RATE_LIMIT_STATUS = 429;
+
+function getWindowRemainingPercent(window) {
+  if (!window || typeof window !== "object" || window.unlimited) return null;
+  if (typeof window.remainingPercentage === "number") return window.remainingPercentage;
+  const total = Number(window.total);
+  const used = Number(window.used);
+  if (total > 0 && Number.isFinite(used)) return ((total - used) / total) * 100;
+  return null;
+}
+
+/** True only when the usage read measured at least one window and none is exhausted. */
+function hasQuotaCapacity(quotas) {
+  const measured = Object.values(quotas || {}).map(getWindowRemainingPercent).filter((v) => v !== null);
+  return measured.length > 0 && measured.every((v) => v > 0);
+}
+
+/** Whether a usage read proves the upstream limit behind this lock key is free again. */
+function isLockReleasedByUsage(provider, usage, lockKey) {
+  if (provider === "codex") return usage.limitReached === false;
+  if (provider === "claude") {
+    const model = lockKey === MODEL_LOCK_ALL ? null : lockKey.slice(MODEL_LOCK_PREFIX.length);
+    return isClaudeUsageAvailable(usage, model);
+  }
+  return hasQuotaCapacity(usage.quotas);
+}
+
+/**
+ * Unlock a 429-limited account when a usage read shows its quota is available again
+ * (reset or quota bought outside 9router). Other errors (401/403/5xx) are left alone.
+ * @param {string} connectionId
+ * @param {object} usage - result of getUsageForProvider
+ * @param {number} readStartedAt - ms timestamp taken before the usage read
+ * @returns {Promise<boolean>} true when the account was unlocked
+ */
+export async function releaseRateLimitFromUsage(connectionId, usage, readStartedAt) {
+  if (!usage?.quotas || usage.message) return false;
+  // Re-read: a fresh 429 may have landed while usage was in flight.
+  const conn = await getProviderConnectionById(connectionId);
+  if (!conn || Number(conn.errorCode) !== RATE_LIMIT_STATUS) return false;
+  if (new Date(conn.lastErrorAt).getTime() > readStartedAt) return false;
+
+  const now = Date.now();
+  const lockKeys = Object.keys(conn).filter((k) => k.startsWith(MODEL_LOCK_PREFIX) && conn[k]);
+  const activeLocks = lockKeys.filter((k) => new Date(conn[k]).getTime() > now);
+  let released;
+  if (activeLocks.length) {
+    released = activeLocks.filter((k) => isLockReleasedByUsage(conn.provider, usage, k));
+    if (released.length === 0) return false;
+  } else {
+    // Locks already expired but the 429 status stayed: clear it only when usage proves capacity.
+    if (!isLockReleasedByUsage(conn.provider, usage, MODEL_LOCK_ALL)) return false;
+    released = [];
+  }
+
+  // Clear the released locks plus any expired ones.
+  const update = Object.fromEntries(lockKeys
+    .filter((k) => released.includes(k) || !activeLocks.includes(k))
+    .map((k) => [k, null]));
+  if (released.length === activeLocks.length) {
+    Object.assign(update, { testStatus: "active", lastError: null, errorCode: null, lastErrorAt: null, backoffLevel: 0 });
+  }
+  await updateProviderConnection(conn.id, update);
+  log.info("AUTH", `${conn.provider} | usage shows quota available, released ${released.length || "stale"} 429 lock(s) for ${conn.id?.slice(0, 8)}`);
+  return true;
 }
 
 /**

@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { cleanupTempDb } from "./cleanupTempDb.js";
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { mergeWithDefaults } from "../../src/lib/db/repos/settingsRepo.js";
 
@@ -24,14 +25,15 @@ beforeAll(async () => {
   process.env.ENABLE_REQUEST_LOGS = "false";
   vi.resetModules();
   db = await import("@/lib/db/index.js");
-  await db.updateSettings({ observabilityEnabled: true, observabilityBatchSize: 1 });
+  await db.initDb();
+  await db.updateSettings({ enableObservability: true, observabilityBatchSize: 1 });
 
   const { getAdapter } = await import("@/lib/db/driver.js");
   adapter = await getAdapter();
 });
 
 afterAll(() => {
-  if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
+  cleanupTempDb(tempDir);
   if (originalDataDir === undefined) delete process.env.DATA_DIR;
   else process.env.DATA_DIR = originalDataDir;
   if (originalEnableRequestLogs === undefined) delete process.env.ENABLE_REQUEST_LOGS;

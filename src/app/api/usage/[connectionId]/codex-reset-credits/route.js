@@ -148,6 +148,7 @@ export async function POST(request, { params }) {
       }
     }
 
+    // A consumed reset credit frees every Codex window; drop the stored locks.
     if (consumeResult.ok) await clearQuotaLocks(connection.id);
     return getResponseForConsumeResult(consumeResult, redeemRequestId);
   } catch (error) {

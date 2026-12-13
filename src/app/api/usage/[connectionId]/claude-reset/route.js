@@ -32,6 +32,7 @@ export async function POST(request, { params }) {
     const result = await consumeClaudeResetGrant(connection.accessToken, grantId, proxyOptions);
 
     if (result.ok) {
+      // A consumed reset grant frees the Claude windows immediately; drop the stored locks.
       await clearQuotaLocks(connection.id);
       return Response.json(result);
     }

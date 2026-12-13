@@ -20,6 +20,9 @@ import { DEFAULT_RETRY_CONFIG, FETCH_CONNECT_TIMEOUT_MS } from "../config/runtim
  * @property {Object}  [oauth]        OAuth flow config (see OAuthConfig). Builds PROVIDER_OAUTH[id].
  * @property {Object}  [media]        Non-LLM services (see MediaConfig). Builds PROVIDER_MEDIA[id].
  * @property {Array}   [models]       Model list; omit = no model key, [] = explicit empty.
+ *                                   Each entry may declare `params: [...]` — extra request
+ *                                   params the model requires (e.g. ["input_type"] for
+ *                                   NVIDIA's asymmetric embedding models).
  * @property {Object}  [features]     Feature flags, e.g. {usage:true}.
  * @property {Object}  [thinkingConfig] Reasoning UI: {options:[...],defaultMode}.
  * @property {boolean} [passthroughModels] Forward client model id untouched.
@@ -38,7 +41,7 @@ import { DEFAULT_RETRY_CONFIG, FETCH_CONNECT_TIMEOUT_MS } from "../config/runtim
  *   format,defaultModel,models:[{id,name,dimensions?}]}.
  *
  * embeddingConfig.passthroughParams (optional): extra client body fields forwarded verbatim
- *   to an OpenAI-compatible embeddings upstream (e.g. NVIDIA `input_type`, `truncate`). Only
+ *   to an OpenAI-compatible embeddings upstream (e.g. NVIDIA `truncate`). Only
  *   listed, string-valued fields are sent — providers that reject unknown params never see them.
  *
  * imageConfig.modelMap (optional): maps a client-facing model id to a provider-resolved id when

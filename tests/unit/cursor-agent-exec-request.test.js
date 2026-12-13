@@ -1,8 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import zlib from "node:zlib";
 
 import { CursorExecutor, parseConnectTrailerError } from "../../open-sse/executors/cursor.js";
-import { encodeField, wrapConnectRPCFrame } from "../../open-sse/utils/cursorProtobuf.js";
+import { decodeMessage, encodeField, wrapConnectRPCFrame } from "../../open-sse/utils/cursorProtobuf.js";
 
 const LEN = 2;
 
@@ -85,20 +85,27 @@ const PRICING_TRAILER = {
   },
 };
 
-function stubAgentSession(executor, frames) {
-  const written = [];
+function agentSession(frames, status = 200) {
   const queue = [...frames];
-  executor.openAgentHttp2Stream = () => ({
-    responseHeaders: Promise.resolve({ ":status": 200 }),
-    write: (frame) => written.push(Buffer.from(frame)),
+  return {
+    responseHeaders: Promise.resolve({ ":status": status }),
+    written: [],
+    write(frame) { this.written.push(Buffer.from(frame)); },
     end() {},
-    close() {},
+    close: vi.fn(),
     async read() {
       if (!queue.length) return { value: undefined, done: true };
-      return { value: queue.shift(), done: false };
+      const value = queue.shift();
+      if (value instanceof Error) throw value;
+      return { value, done: false };
     },
-  });
-  return written;
+  };
+}
+
+function stubAgentSession(executor, frames) {
+  const session = agentSession(frames);
+  executor.openAgentHttp2Stream = () => session;
+  return session.written;
 }
 
 const credentials = {
@@ -128,6 +135,74 @@ async function runAgent({ frames, stream, model = "gpt-5.2", tools }) {
 }
 
 describe("CursorExecutor AgentService exec_request handling", () => {
+  for (const intent of [{ reasoning_effort: "high" }, { reasoning: { effort: "high" } }]) {
+    it(`passes ${Object.keys(intent)[0]} through the AgentService executor`, async () => {
+      const executor = new CursorExecutor();
+      const written = stubAgentSession(executor, [textFrame("hello"), turnEndedFrame()]);
+      const result = await executor.executeAgent({
+        model: "gpt-5.2", body: { messages: [{ role: "user", content: "hi" }], ...intent },
+        stream: false, credentials,
+      });
+      expect(result.response.status).toBe(200);
+      const run = decodeMessage(decodeMessage(written[0].subarray(5)).get(1)[0].value);
+      const requested = decodeMessage(run.get(9)[0].value);
+      const parameter = decodeMessage(requested.get(3)[0].value);
+      expect(Buffer.from(parameter.get(1)[0].value).toString()).toBe("reasoning");
+      expect(Buffer.from(parameter.get(2)[0].value).toString()).toBe("high");
+    });
+  }
+
+  for (const frames of [[], [turnEndedFrame()]]) {
+    it(`rejects an empty ${frames.length ? "explicit turn" : "EOF"} without a successful SSE stop`, async () => {
+      const { result } = await runAgent({ frames, stream: true });
+      const text = await result.response.text();
+      const events = parseSSE(text);
+      expect(events.filter((event) => event.error)).toHaveLength(1);
+      expect(events.some((event) => event.choices?.[0]?.finish_reason === "stop")).toBe(false);
+      expect(text.match(/data: \[DONE\]/g)).toHaveLength(1);
+    });
+
+    it(`rejects an empty ${frames.length ? "explicit turn" : "EOF"} for non-stream clients`, async () => {
+      const { result } = await runAgent({ frames, stream: false });
+      expect(result.response.status).toBe(400);
+      expect((await result.response.json()).error.message).toContain("empty turn");
+    });
+  }
+
+  it("closes the first session and preserves its HTTP error if reading the error body fails", async () => {
+    const executor = new CursorExecutor();
+    const session = agentSession([Buffer.from("unavailable"), new Error("reset")], 503);
+    executor.openAgentHttp2Stream = () => session;
+    const { response } = await executor.execute({
+      model: "gpt-5.2", body: { messages: [{ role: "user", content: "hi" }] },
+      stream: true, credentials,
+    });
+    expect(response.status).toBe(503);
+    expect((await response.json()).error.message).toContain("unavailable");
+    expect(session.close).toHaveBeenCalledOnce();
+  });
+
+  it("returns a connection error when the stream fails before the first event", async () => {
+    const executor = new CursorExecutor();
+    const session = agentSession([emptyUpdateFrame(), new Error("transport interrupted")]);
+    executor.openAgentHttp2Stream = () => session;
+    const { response } = await executor.execute({
+      model: "gpt-5.2", body: { messages: [{ role: "user", content: "hi" }] },
+      stream: true, credentials,
+    });
+    expect(response.status).toBe(500);
+    expect((await response.json()).error).toMatchObject({ type: "connection_error", message: "transport interrupted" });
+    expect(session.close).toHaveBeenCalledOnce();
+  });
+
+  it("errors the response stream when a read fails after output starts", async () => {
+    const { result } = await runAgent({
+      frames: [textFrame("partial"), new Error("transport interrupted")], stream: true,
+    });
+    expect(result.response.status).toBe(200);
+    await expect(result.response.text()).rejects.toThrow("transport interrupted");
+  });
+
   it("acknowledges a request-context exec request without ending the turn", async () => {
     const { result, written } = await runAgent({
       frames: [execRequestFrame(10), textFrame("hello")],
@@ -342,5 +417,157 @@ describe("CursorExecutor AgentService Connect trailer errors", () => {
     expect(late.result.response.status).toBe(200);
     const payload = await late.result.response.json();
     expect(payload.choices[0].message.content).toBe("done");
+  });
+});
+
+describe("Cursor long-session empty-turn recovery", () => {
+  // agent.v1.AgentClientMessage.run_request → conversation_action (2) →
+  // user_action (1) → conversation_history (7). Present = full replay frame.
+  function runFrameHasHistory(frame) {
+    const run = decodeMessage(decodeMessage(frame.subarray(5)).get(1)[0].value);
+    const userAction = decodeMessage(decodeMessage(run.get(2)[0].value).get(1)[0].value);
+    return userAction.has(7);
+  }
+
+  // 79 filler turns + the live user turn → threshold met by default (80).
+  const longBody = {
+    messages: [
+      ...Array.from({ length: 79 }, (_, i) => ({ role: "user", content: `m${i}` })),
+      { role: "user", content: "answer me" },
+    ],
+  };
+
+  function stubSequentialAgentSessions(executor, attempts) {
+    const writtenPerAttempt = [];
+    let call = 0;
+    executor.openAgentHttp2Stream = () => {
+      const frames = attempts[Math.min(call, attempts.length - 1)];
+      const session = agentSession(frames);
+      writtenPerAttempt.push(session.written);
+      call++;
+      return session;
+    };
+    return writtenPerAttempt;
+  }
+
+  for (const stream of [true, false]) {
+    it.each([401, 429, 503])(`preserves retry HTTP %i and closes both sessions (stream=${stream})`, async (status) => {
+      const executor = new CursorExecutor();
+      const first = agentSession([]);
+      const message = Buffer.from("upstream refusé");
+      const retry = agentSession([message.subarray(0, -1), message.subarray(-1)], status);
+      executor.openAgentHttp2Stream = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(retry);
+      const { response } = await executor.execute({ model: "gpt-5.2", body: longBody, stream, credentials });
+      expect(response.status).toBe(status);
+      expect((await response.json()).error.message).toContain("upstream refusé");
+      expect(first.close).toHaveBeenCalledOnce();
+      expect(retry.close).toHaveBeenCalledOnce();
+    });
+
+    it(`closes both sessions when retry headers reject (stream=${stream})`, async () => {
+      const executor = new CursorExecutor();
+      const first = agentSession([]);
+      const retry = agentSession([]);
+      executor.openAgentHttp2Stream = vi.fn().mockReturnValueOnce(first).mockImplementationOnce(() => {
+        retry.responseHeaders = Promise.reject(new Error("headers interrupted"));
+        return retry;
+      });
+      const { response } = await executor.execute({ model: "gpt-5.2", body: longBody, stream, credentials });
+      expect(response.status).toBe(500);
+      expect((await response.json()).error.message).toContain("headers interrupted");
+      expect(first.close).toHaveBeenCalledOnce();
+      expect(retry.close).toHaveBeenCalledOnce();
+    });
+  }
+
+  it("retries a wedged long session once with a tail-only frame (streaming)", async () => {
+    const executor = new CursorExecutor();
+    const writtenPerAttempt = stubSequentialAgentSessions(executor, [
+      [],
+      [textFrame("recovered"), turnEndedFrame()],
+    ]);
+    const result = await executor.executeAgent({
+      model: "gpt-5.2", body: longBody, stream: true, credentials,
+    });
+
+    // Consumption (and therefore the retry) is lazy: drain the stream first.
+    const text = await result.response.text();
+    expect(writtenPerAttempt).toHaveLength(2);
+    // First attempt replays full history; the retry ships a tail-only frame.
+    expect(runFrameHasHistory(writtenPerAttempt[0][0])).toBe(true);
+    expect(runFrameHasHistory(writtenPerAttempt[1][0])).toBe(false);
+
+    const events = parseSSE(text);
+    const content = events.map((e) => e.choices?.[0]?.delta?.content || "").join("");
+    expect(content).toBe("recovered");
+    expect(events.filter((e) => e.error)).toHaveLength(0);
+    expect(events.filter((e) => e.choices?.[0]?.finish_reason === "stop")).toHaveLength(1);
+    expect(text.match(/data: \[DONE\]/g)).toHaveLength(1);
+  });
+
+  it("recovers a wedged long session for non-stream clients", async () => {
+    const executor = new CursorExecutor();
+    stubSequentialAgentSessions(executor, [
+      [],
+      [textFrame("ok"), turnEndedFrame()],
+    ]);
+    const result = await executor.executeAgent({
+      model: "gpt-5.2", body: longBody, stream: false, credentials,
+    });
+    expect(result.response.status).toBe(200);
+    const payload = await result.response.json();
+    expect(payload.choices[0].message.content).toBe("ok");
+  });
+
+  it("does not retry a short session — first-message empty stays an error", async () => {
+    const executor = new CursorExecutor();
+    const writtenPerAttempt = stubSequentialAgentSessions(executor, [[]]);
+    const result = await executor.executeAgent({
+      model: "gpt-5.2", body: { messages: [{ role: "user", content: "hi" }] },
+      stream: true, credentials,
+    });
+
+    expect(writtenPerAttempt).toHaveLength(1);
+    const text = await result.response.text();
+    const events = parseSSE(text);
+    expect(events.filter((e) => e.error)).toHaveLength(1);
+    expect(events.some((e) => e.choices?.[0]?.finish_reason === "stop")).toBe(false);
+  });
+
+  it("does not retry once real content has streamed", async () => {
+    const executor = new CursorExecutor();
+    // Content followed by EOF: the turn completes with what was emitted.
+    const writtenPerAttempt = stubSequentialAgentSessions(executor, [
+      [textFrame("partial")],
+    ]);
+    const result = await executor.executeAgent({
+      model: "gpt-5.2", body: longBody, stream: true, credentials,
+    });
+
+    expect(writtenPerAttempt).toHaveLength(1);
+    const events = parseSSE(await result.response.text());
+    const content = events.map((e) => e.choices?.[0]?.delta?.content || "").join("");
+    expect(content).toBe("partial");
+    expect(events.filter((e) => e.error)).toHaveLength(0);
+  });
+
+  it("tailOnlyCursorMessages keeps system, drops bulk history, keeps the live turn", async () => {
+    const { tailOnlyCursorMessages } = await import("../../open-sse/executors/cursor.js");
+    const messages = [
+      { role: "system", content: "be helpful" },
+      ...Array.from({ length: 90 }, (_, i) => ({ role: "user", content: `m${i}` })),
+      { role: "assistant", content: "working on it" },
+      { role: "tool", content: "result" },
+      { role: "user", content: "final ask" },
+    ];
+    const trimmed = tailOnlyCursorMessages(messages);
+    expect(trimmed[0]).toEqual({ role: "system", content: "be helpful" });
+    expect(trimmed).toHaveLength(3);
+    expect(trimmed[1].content).toContain("94 messages trimmed");
+    expect(trimmed[2].content).toBe("final ask");
+
+    // Idempotent: prior [9router] notes are stripped on re-trim.
+    const again = tailOnlyCursorMessages(trimmed);
+    expect(again.filter((m) => String(m.content).includes("[9router]"))).toHaveLength(1);
   });
 });

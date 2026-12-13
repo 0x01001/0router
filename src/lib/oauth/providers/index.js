@@ -11,6 +11,7 @@ import grokCli from "./grok-cli.js";
 import muse from "./muse.js";
 import geminiCli from "./gemini-cli.js";
 import antigravity from "./antigravity.js";
+import googleAiPlan from "./google-ai-plan.js";
 import iflow from "./iflow.js";
 import qoder from "./qoder.js";
 import qoderCn from "./qoder-cn.js";
@@ -29,6 +30,10 @@ import trae from "./trae.js";
 import windsurf from "./windsurf.js";
 import zed from "./zed.js";
 import glm from "./glm.js";
+import minimaxCode from "./minimax-code.js";
+import minimaxCodeGlobal from "./minimax-code-global.js";
+import nous from "./nous.js";
+import opencodeConsole from "./opencode-console.js";
 
 // Provider configurations
 const PROVIDERS = {
@@ -39,6 +44,7 @@ const PROVIDERS = {
   muse,
   "gemini-cli": geminiCli,
   antigravity,
+  "google-ai-plan": googleAiPlan,
   iflow,
   qoder,
   "qoder-cn": qoderCn,
@@ -57,6 +63,12 @@ const PROVIDERS = {
   windsurf,
   zed,
   glm,
+  "minimax-code": minimaxCode,
+  "minimax-code-global": minimaxCodeGlobal,
+  nous,
+  // Go and Zen bill through the same OpenCode Console account.
+  "opencode-go": opencodeConsole,
+  "opencode-zen": opencodeConsole,
 };
 
 export { PROVIDERS };

@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { cleanupTempDb } from "./cleanupTempDb.js";
 import { describe, it, beforeAll, afterAll, vi } from "vitest";
 
 const N_ITEMS = 500;
@@ -43,7 +44,7 @@ beforeAll(async () => {
 });
 
 afterAll(() => {
-  if (tempSqlite) fs.rmSync(tempSqlite, { recursive: true, force: true });
+  cleanupTempDb(tempSqlite);
   if (tempLowdb) fs.rmSync(tempLowdb, { recursive: true, force: true });
   if (originalDataDir === undefined) delete process.env.DATA_DIR;
   else process.env.DATA_DIR = originalDataDir;

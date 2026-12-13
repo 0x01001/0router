@@ -58,6 +58,9 @@ export function getOAuthClientMetadata() {
   return { ideType: 9, platform: getOAuthPlatformEnum(), pluginType: 2 };
 }
 
+// Google AI plan (per-user quota) — Authorization Code + PKCE, DPoP-bound refresh token
+export const GOOGLE_AI_PLAN_CONFIG = { ...PROVIDER_OAUTH["google-ai-plan"] };
+
 // OpenAI OAuth Configuration (Authorization Code Flow with PKCE)
 export const OPENAI_CONFIG = { ...PROVIDER_OAUTH["openai"] };
 
@@ -212,6 +215,9 @@ export const WINDSURF_CONFIG = {
 // refresh grant).
 export const GLM_OAUTH_CONFIG = { ...PROVIDER_OAUTH["glm"] };
 
+// OpenCode Console device sign-in — shared by OpenCode Go and OpenCode Zen.
+export const OPENCODE_CONSOLE_CONFIG = { ...PROVIDER_OAUTH["opencode-go"] };
+
 // Zed hosted LLM aggregator — RSA keypair native-app auth (NOT OAuth).
 // Client generates ephemeral RSA-2048 keypair; user signs in at zed.dev/native_app_signin;
 // Zed redirects to local callback with access_token RSA-encrypted against our public key.
@@ -222,6 +228,17 @@ export const ZED_HOSTED_CONFIG = {
   llmBaseUrl: "https://cloud.zed.dev",
   defaultNativeAppPort: 58443,
   oauthTimeoutMs: 600_000,
+};
+
+// Nous Research Portal — OAuth 2.0 Device Code flow (RFC 8628) + agent key minting
+export const NOUS_CONFIG = {
+  clientId: "hermes-cli",
+  portalBaseUrl: "https://portal.nousresearch.com",
+  deviceCodeUrl: "https://portal.nousresearch.com/api/oauth/device/code",
+  tokenUrl: "https://portal.nousresearch.com/api/oauth/token",
+  agentKeyUrl: "https://portal.nousresearch.com/api/oauth/agent-key",
+  inferenceBaseUrl: "https://inference-api.nousresearch.com/v1",
+  scope: "inference:invoke inference:mint_agent_key",
 };
 
 // OAuth timeout (5 minutes)
@@ -254,4 +271,5 @@ export const PROVIDERS = {
   WINDSURF: "windsurf",
   GLM: "glm",
   ZED: "zed",
+  NOUS: "nous",
 };

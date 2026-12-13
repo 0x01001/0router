@@ -348,12 +348,15 @@ describe("handleImageGenerationCore", () => {
     expect(responseBody.data[0].b64_json).toBeTruthy();
   });
 
-  it.each(["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"])("generates image with Codex %s-image using current Codex version header", async (model) => {
+  it.each(["gpt-6-sol"])("generates image with Codex %s-image using current Codex version header", async (model) => {
     global.fetch.mockResolvedValueOnce(
       new Response(
         [
           "event: response.output_item.done",
           'data: {"item":{"type":"image_generation_call","result":"base64codeximage"}}',
+          "",
+          "event: response.completed",
+          'data: {"response":{"usage":{"input_tokens":123,"output_tokens":456,"total_tokens":579,"input_tokens_details":{"cached_tokens":12}}}}',
           "",
           "",
         ].join("\n"),
@@ -361,6 +364,7 @@ describe("handleImageGenerationCore", () => {
       )
     );
 
+    const onUsage = vi.fn();
     const result = await handleImageGenerationCore({
       body: {
         prompt: "A green square",
@@ -373,6 +377,7 @@ describe("handleImageGenerationCore", () => {
         providerSpecificData: { chatgptAccountId: "account-123" },
       },
       log: null,
+      onUsage,
     });
 
     expect(result.success).toBe(true);
@@ -397,9 +402,15 @@ describe("handleImageGenerationCore", () => {
 
     const responseBody = await result.response.json();
     expect(responseBody.data[0].b64_json).toBe("base64codeximage");
+    expect(onUsage).toHaveBeenCalledWith({
+      prompt_tokens: 123,
+      completion_tokens: 456,
+      total_tokens: 579,
+      cached_tokens: 12,
+    });
   });
 
-  it("generates image with Codex gpt-image-2.5 tool model", async () => {
+  it("generates image with Codex gpt-image-2.5 tool model when output controls need Responses", async () => {
     mockCodexImageFetch("base64codeximage");
 
     const result = await handleImageGenerationCore({
@@ -420,17 +431,53 @@ describe("handleImageGenerationCore", () => {
     const requestBody = codexResponsesBody();
     expect(requestBody.model).toBe("gpt-6.1-sol");
     expect(requestBody.tools).toEqual([
-      { type: "image_generation", output_format: "png", size: "1024x1024", action: "generate", model: "gpt-image-2.5" },
+      { type: "image_generation", output_format: "png", action: "generate", model: "gpt-image-2.5", size: "1024x1024" },
     ]);
     expect(requestBody.tool_choice).toEqual({ type: "image_generation" });
-    expect(requestBody.reasoning).toEqual({ effort: "medium", summary: "auto" });
+    expect(requestBody.reasoning).toBeNull();
 
     const responseBody = await result.response.json();
     expect(responseBody.data[0].b64_json).toBe("base64codeximage");
   });
 
-  it("edits image with Codex gpt-image-2.6-sunburst tool model", async () => {
-    mockCodexImageFetch("base64codexedit");
+  it("generates image with Codex gpt-image-2.5 native OAuth endpoint", async () => {
+    global.fetch.mockResolvedValueOnce(Response.json({
+      created: 123,
+      data: [{ b64_json: "base64codeximage" }],
+    }));
+
+    const result = await handleImageGenerationCore({
+      body: {
+        prompt: "A futuristic city",
+        size: "auto",
+        output_format: "png",
+      },
+      modelInfo: { provider: "codex", model: "gpt-image-2.5" },
+      credentials: {
+        accessToken: "codex-token",
+        providerSpecificData: { chatgptAccountId: "account-123" },
+      },
+      log: null,
+    });
+
+    expect(result.success).toBe(true);
+    const fetchCall = global.fetch.mock.calls[0];
+    const requestBody = JSON.parse(fetchCall[1].body);
+    expect(fetchCall[0]).toBe("https://chatgpt.com/backend-api/codex/images/generations");
+    expect(requestBody.model).toBe("gpt-image-2.5");
+    expect(requestBody.prompt).toBe("A futuristic city");
+    expect(requestBody.tools).toBeUndefined();
+    expect(requestBody.reasoning).toBeUndefined();
+
+    const responseBody = await result.response.json();
+    expect(responseBody.data[0].b64_json).toBe("base64codeximage");
+  });
+
+  it("edits image with Codex gpt-image-2.6-sunburst native edits endpoint", async () => {
+    global.fetch.mockResolvedValueOnce(Response.json({
+      created: 123,
+      data: [{ b64_json: "base64codexedit" }],
+    }));
 
     const result = await handleImageGenerationCore({
       body: { prompt: "Make it blue", image: "aGVsbG8=" },
@@ -440,12 +487,71 @@ describe("handleImageGenerationCore", () => {
     });
 
     expect(result.success).toBe(true);
+    const [url, init] = global.fetch.mock.calls[0];
+    expect(url).toBe("https://chatgpt.com/backend-api/codex/images/edits");
+    const requestBody = JSON.parse(init.body);
+    expect(requestBody.model).toBe("gpt-image-2.6-sunburst");
+    expect(requestBody.images).toEqual([{ image_url: "data:image/png;base64,aGVsbG8=" }]);
+    expect(requestBody.tools).toBeUndefined();
+  });
+
+  it("surfaces Codex image tool failures from response.failed", async () => {
+    global.fetch.mockImplementation(async (url) => String(url).includes("/codex/models")
+      ? new Response("{}", { status: 404 })
+      : new Response(
+        [
+          "event: response.image_generation_call.generating",
+          'data: {"item":{"type":"image_generation_call","status":"in_progress"}}',
+          "",
+          "event: response.failed",
+          'data: {"response":{"status":"failed","error":{"message":"Complexity \'medium\' is not supported for this image model."}}}',
+          "",
+          "",
+        ].join("\n"),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } }
+      ));
+
+    const result = await handleImageGenerationCore({
+      body: { prompt: "A red apple", size: "1024x1024" },
+      modelInfo: { provider: "codex", model: "gpt-image-2.5" },
+      credentials: { accessToken: "codex-token", providerSpecificData: {} },
+      streamToClient: true,
+      log: null,
+    });
+
+    expect(result.success).toBe(true);
+    const responseText = await result.response.text();
+    expect(responseText).toContain("Complexity 'medium' is not supported for this image model.");
+    expect(responseText).not.toContain("Account may not be entitled");
+  });
+
+  it.each(["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"])("routes Codex %s without the unsupported complexity override", async (model) => {
+    mockCodexImageFetch("base64codeximage");
+
+    const result = await handleImageGenerationCore({
+      body: {
+        prompt: "A futuristic city",
+        size: "1024x1024",
+        quality: "high",
+        complexity: "medium",
+        output_format: "png",
+      },
+      modelInfo: { provider: "codex", model },
+      credentials: { accessToken: "codex-token", providerSpecificData: { chatgptAccountId: "account-123" } },
+      log: null,
+    });
+
+    expect(result.success).toBe(true);
     const requestBody = codexResponsesBody();
     expect(requestBody.model).toBe("gpt-6.1-sol");
-    expect(requestBody.tools).toEqual([
-      { type: "image_generation", output_format: "png", action: "edit", model: "gpt-image-2.6-sunburst" },
-    ]);
-    expect(requestBody.tool_choice).toEqual({ type: "image_generation" });
+    expect(requestBody.tools).toEqual([{
+      type: "image_generation",
+      output_format: "png",
+      action: "generate",
+      model,
+      size: "1024x1024",
+      quality: "high",
+    }]);
   });
 
   it("generates image with Cloudflare Workers AI JSON response", async () => {
