@@ -5,6 +5,8 @@ import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { getEmbeddingAdapter } from "./embeddingProviders/index.js";
 import { PROVIDER_ID_TO_ALIAS, getModelParams } from "../config/providerModels.js";
 import { resolveInputType } from "../config/embeddingParams.js";
+import { isInRestrictedLogContext, formatSafeErrorForLog } from "../utils/restrictedLogContext.js";
+import { combineSignals, isClientAbortError } from "../utils/abortUtils.js";
 
 /**
  * Resolve `input_type` for models that declare it (registry `models[].params`).
@@ -30,6 +32,7 @@ export async function handleEmbeddingsCore({
   log,
   onCredentialsRefreshed,
   onRequestSuccess,
+  signal = null,
 }) {
   const { provider, model } = modelInfo;
 
@@ -72,24 +75,45 @@ export async function handleEmbeddingsCore({
       ...(inputType ? { input_type: inputType } : {}),
     });
   } catch (error) {
-    log?.debug?.("EMBEDDINGS", `Request build failed: ${error.message}`);
-    return createErrorResult(HTTP_STATUS.BAD_REQUEST, `[${provider}/${model}] ${error.message}`);
+    const restrictedLog = isInRestrictedLogContext();
+    const safeMsg = restrictedLog ? formatSafeErrorForLog(error, HTTP_STATUS.BAD_REQUEST, true) : error.message;
+    log?.debug?.("EMBEDDINGS", `Request build failed: ${safeMsg}`);
+    return createErrorResult(HTTP_STATUS.BAD_REQUEST, restrictedLog ? safeMsg : `[${provider}/${model}] ${error.message}`);
   }
 
   log?.debug?.("EMBEDDINGS", `${provider.toUpperCase()} | ${model} | input=${Array.isArray(input) ? `array[${input.length}]` : "string"}${inputType ? ` | input_type=${inputType}` : ""}`);
 
+  const makeFetchSignal = () => {
+    const timeoutSig =
+      typeof AbortSignal?.timeout === "function"
+        ? AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS)
+        : null;
+    return combineSignals(signal, timeoutSig);
+  };
+
+  if (signal?.aborted) {
+    return { ...createErrorResult(499, "Request aborted"), fetchStarted: false };
+  }
+
+  let fetchStarted = false;
   let providerResponse;
   try {
+    const fetchSignal = makeFetchSignal();
+    fetchStarted = true;
     providerResponse = await fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify(requestBody),
-      ...(typeof AbortSignal?.timeout === "function"
-        ? { signal: AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS) }
-        : {}),
+      ...(fetchSignal ? { signal: fetchSignal } : {}),
     });
   } catch (error) {
-    const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
+    if (isClientAbortError(error, signal)) {
+      return { ...createErrorResult(499, "Request aborted"), fetchStarted };
+    }
+    const restrictedLog = isInRestrictedLogContext();
+    const errMsg = restrictedLog
+      ? formatSafeErrorForLog(error, HTTP_STATUS.BAD_GATEWAY, true)
+      : formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
     log?.debug?.("EMBEDDINGS", `Fetch error: ${errMsg}`);
     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);
   }
@@ -101,11 +125,24 @@ export async function handleEmbeddingsCore({
     (providerResponse.status === HTTP_STATUS.UNAUTHORIZED ||
       providerResponse.status === HTTP_STATUS.FORBIDDEN)
   ) {
-    const newCredentials = await refreshWithRetry(
-      () => executor.refreshCredentials(credentials, log),
-      3,
-      log
-    );
+    let newCredentials = null;
+    try {
+      newCredentials = await refreshWithRetry(
+        () => executor.refreshCredentials(credentials, log),
+        3,
+        log,
+        signal
+      );
+    } catch (error) {
+      if (isClientAbortError(error, signal)) {
+        return { ...createErrorResult(499, "Request aborted"), fetchStarted: false };
+      }
+      newCredentials = null;
+    }
+
+    if (signal?.aborted) {
+      return { ...createErrorResult(499, "Request aborted"), fetchStarted: false };
+    }
 
     if (newCredentials?.accessToken || newCredentials?.apiKey) {
       log?.info?.("TOKEN", `${provider.toUpperCase()} | refreshed for embeddings`);
@@ -115,12 +152,18 @@ export async function handleEmbeddingsCore({
       try {
         const retryHeaders = adapter.buildHeaders(credentials, ctx);
         const retryUrl = adapter.buildUrl(model, credentials, ctx);
+        const retrySignal = makeFetchSignal();
+        fetchStarted = true;
         providerResponse = await fetch(retryUrl, {
           method: "POST",
           headers: retryHeaders,
           body: JSON.stringify(requestBody),
+          ...(retrySignal ? { signal: retrySignal } : {}),
         });
-      } catch {
+      } catch (error) {
+        if (isClientAbortError(error, signal)) {
+          return { ...createErrorResult(499, "Request aborted"), fetchStarted };
+        }
         log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`);
       }
     } else {
@@ -129,8 +172,23 @@ export async function handleEmbeddingsCore({
   }
 
   if (!providerResponse.ok) {
-    const { statusCode, message } = await parseUpstreamError(providerResponse);
-    const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
+    let statusCode, message;
+    try {
+      ({ statusCode, message } = await parseUpstreamError(providerResponse));
+    } catch (error) {
+      if (isClientAbortError(error, signal)) {
+        return { ...createErrorResult(499, "Request aborted"), fetchStarted: false };
+      }
+      statusCode = providerResponse.status || HTTP_STATUS.BAD_GATEWAY;
+      message = error?.message || "Upstream error";
+    }
+    if (signal?.aborted) {
+      return { ...createErrorResult(499, "Request aborted"), fetchStarted: false };
+    }
+    const restrictedLog = isInRestrictedLogContext();
+    const errMsg = restrictedLog
+      ? formatSafeErrorForLog(message, statusCode, true)
+      : formatProviderError(new Error(message), provider, model, statusCode);
     log?.debug?.("EMBEDDINGS", `Provider error: ${errMsg}`);
     return createErrorResult(statusCode, errMsg);
   }
@@ -138,7 +196,10 @@ export async function handleEmbeddingsCore({
   let responseBody;
   try {
     responseBody = await providerResponse.json();
-  } catch {
+  } catch (error) {
+    if (isClientAbortError(error, signal)) {
+      return { ...createErrorResult(499, "Request aborted"), fetchStarted };
+    }
     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
   }
 

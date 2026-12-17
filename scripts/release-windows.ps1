@@ -48,13 +48,14 @@ function Ensure-BuildDependencies {
 }
 
 function Invoke-Tests {
-  Write-Step "Running targeted Cursor tests"
-  Push-Location $RootDir
+  Write-Step "Running targeted Cursor and restricted-ingress tests"
+  Push-Location (Join-Path $RootDir "tests")
   try {
-    npm exec --yes --package=vitest -- vitest run `
-      tests/unit/cursor-default.test.js `
-      tests/unit/cursor-composer-thinking.test.js `
-      tests/unit/cursor-agent-exec-request.test.js
+    npx vitest run `
+      unit/cursor-default.test.js `
+      unit/cursor-composer-thinking.test.js `
+      unit/cursor-agent-exec-request.test.js `
+      unit/restricted-ingress/
     if ($LASTEXITCODE -ne 0) { throw "Tests failed with exit code $LASTEXITCODE" }
   } finally {
     Pop-Location
@@ -112,6 +113,12 @@ if ($runTests) {
 
 Write-Step "Local release: $($script:ReleaseInfo.DisplayVersion)"
 Invoke-Build
+
+if ($runTests) {
+  Write-Step "Running post-build restricted-ingress HTTP smoke check"
+  & node (Join-Path $RootDir "scripts\verify-restricted-ingress-standalone.mjs") --bundle (Join-Path $RootDir "cli\app")
+  if ($LASTEXITCODE -ne 0) { throw "Post-build restricted-ingress smoke check failed with exit code $LASTEXITCODE" }
+}
 
 & "$ScriptDir\deploy-windows.ps1" `
   -InstallDir $resolvedInstallDir `

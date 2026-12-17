@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { EventEmitter } from "events";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
@@ -9,6 +10,13 @@ function maskApiKey(key) {
   if (trimmed.length <= 12) return trimmed.charAt(0) + "***";
   // Keep the tail: keys sharing a machine-id prefix (team keys) must not collide.
   return trimmed.slice(0, 8) + "***" + trimmed.slice(-4);
+}
+
+export function hashApiKeyId(key) {
+  if (!key || typeof key !== "string") return null;
+  const trimmed = key.trim();
+  if (!trimmed) return null;
+  return `k_${crypto.createHash("sha256").update(trimmed).digest("hex").slice(0, 16)}`;
 }
 
 const PENDING_TIMEOUT_MS = 60 * 1000;
@@ -90,9 +98,18 @@ function aggregateEntryToDay(day, entry) {
     addToCounter(day.byAccount, entry.connectionId, { ...vals, meta: { rawModel: entry.model, provider: entry.provider } });
   }
 
-  const apiKeyVal = entry.apiKey && typeof entry.apiKey === "string" ? entry.apiKey : "local-no-key";
-  const akModelKey = `${apiKeyVal}|${entry.model}|${entry.provider || "unknown"}`;
-  addToCounter(day.byApiKey, akModelKey, { ...vals, meta: { rawModel: entry.model, provider: entry.provider, apiKey: entry.apiKey || null } });
+  const rawApiKey = entry.apiKey && typeof entry.apiKey === "string" ? entry.apiKey.trim() : "";
+  const apiKeyId = rawApiKey ? hashApiKeyId(rawApiKey) : "local-no-key";
+  const akModelKey = `${apiKeyId}|${entry.model}|${entry.provider || "unknown"}`;
+  addToCounter(day.byApiKey, akModelKey, {
+    ...vals,
+    meta: {
+      rawModel: entry.model,
+      provider: entry.provider,
+      apiKeyId: rawApiKey ? apiKeyId : null,
+      apiKeyMasked: rawApiKey ? maskApiKey(rawApiKey) : null,
+    },
+  });
 
   const endpoint = entry.endpoint || "Unknown";
   const epKey = `${endpoint}|${entry.model}|${entry.provider || "unknown"}`;
@@ -240,7 +257,7 @@ export async function getActiveRequests() {
   return { activeRequests, recentRequests, errorProvider };
 }
 
-export async function saveRequestUsage(entry) {
+export async function saveRequestUsage(entry, options = {}) {
   try {
     const db = await getAdapter();
 
@@ -250,28 +267,40 @@ export async function saveRequestUsage(entry) {
     const tokens = entry.tokens || {};
     const promptTokens = tokens.prompt_tokens || tokens.input_tokens || 0;
     const completionTokens = tokens.completion_tokens || tokens.output_tokens || 0;
+    const meta = {
+      ...(entry.meta && typeof entry.meta === "object" ? entry.meta : {}),
+      ...(entry.requestId ? { requestId: entry.requestId } : {}),
+      ...(entry.usageCallId ? { usageCallId: entry.usageCallId } : {}),
+    };
 
     let inserted = false;
 
     // All 3 writes (history insert, daily upsert, lifetime counter) in ONE transaction.
     // better-sqlite3 is sync → no JS yield mid-transaction → no race in same process.
     db.transaction(() => {
-      const existing = db.get(
-        `SELECT id, endpoint FROM usageHistory
-         WHERE timestamp = ?
-           AND COALESCE(provider, '') = COALESCE(?, '')
-           AND COALESCE(model, '') = COALESCE(?, '')
-           AND COALESCE(connectionId, '') = COALESCE(?, '')
-           AND COALESCE(apiKey, '') = COALESCE(?, '')
-           AND promptTokens = ?
-           AND completionTokens = ?
-         ORDER BY id DESC LIMIT 1`,
-        [
-          entry.timestamp, entry.provider || null, entry.model || null,
-          entry.connectionId || null, entry.apiKey || null,
-          promptTokens, completionTokens,
-        ]
-      );
+      const existing = entry.usageCallId
+        ? db.get(
+            `SELECT id, endpoint FROM usageHistory
+             WHERE json_extract(meta, '$.usageCallId') = ?
+             ORDER BY id DESC LIMIT 1`,
+            [entry.usageCallId]
+          )
+        : db.get(
+            `SELECT id, endpoint FROM usageHistory
+             WHERE timestamp = ?
+               AND COALESCE(provider, '') = COALESCE(?, '')
+               AND COALESCE(model, '') = COALESCE(?, '')
+               AND COALESCE(connectionId, '') = COALESCE(?, '')
+               AND COALESCE(apiKey, '') = COALESCE(?, '')
+               AND promptTokens = ?
+               AND completionTokens = ?
+             ORDER BY id DESC LIMIT 1`,
+            [
+              entry.timestamp, entry.provider || null, entry.model || null,
+              entry.connectionId || null, entry.apiKey || null,
+              promptTokens, completionTokens,
+            ]
+          );
 
       if (existing) {
         if (!existing.endpoint && entry.endpoint) {
@@ -286,7 +315,7 @@ export async function saveRequestUsage(entry) {
           entry.timestamp, entry.provider || null, entry.model || null,
           entry.connectionId || null, entry.apiKey || null, entry.endpoint || null,
           promptTokens, completionTokens, entry.cost || 0, entry.status || "ok",
-          stringifyJson(tokens), stringifyJson({}),
+          stringifyJson(tokens), stringifyJson(meta),
         ]
       );
 
@@ -312,6 +341,7 @@ export async function saveRequestUsage(entry) {
     }
   } catch (e) {
     console.error("Failed to save usage stats:", e);
+    if (options?.throwOnError) throw e;
   }
 }
 
@@ -369,7 +399,12 @@ export async function getUsageStats(period = "all") {
   try { allApiKeys = await getApiKeys(); } catch {}
   const apiKeyMap = {};
   for (const k of allApiKeys) {
-    if (k.key) apiKeyMap[k.key.trim()] = { name: k.name, id: k.id, createdAt: k.createdAt };
+    if (k.key) {
+      const trimmed = k.key.trim();
+      const info = { name: k.name, id: k.id, createdAt: k.createdAt, masked: maskApiKey(trimmed) };
+      apiKeyMap[trimmed] = info;
+      apiKeyMap[hashApiKeyId(trimmed)] = info;
+    }
   }
 
   // recentRequests from live history (last 100 entries enough for 20 deduped)
@@ -508,20 +543,28 @@ export async function getUsageStats(period = "all") {
         const rawModel = ak.rawModel || "";
         const provider = ak.provider || "";
         const providerDisplayName = providerNodeNameMap[provider] || provider;
-        const apiKeyVal = ak.apiKey ? ak.apiKey.trim() : null;
-        const keyInfo = apiKeyVal ? apiKeyMap[apiKeyVal] : null;
-        const apiKeyMasked = maskApiKey(apiKeyVal);
-        const keyName = keyInfo?.name || (apiKeyVal ? (apiKeyMasked || apiKeyVal.slice(0, 8) + "...") : "Local (No API Key)");
-        const apiKeyKey = apiKeyMasked || "local-no-key";
-        if (!stats.byApiKey[akKey]) {
-          stats.byApiKey[akKey] = { requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cost: 0, rawModel, provider: providerDisplayName, apiKeyMasked, keyName, apiKeyKey, lastUsed: dateKey };
+        const legacyRaw = ak.apiKey && typeof ak.apiKey === "string" ? ak.apiKey.trim() : null;
+        let normalizedId = ak.apiKeyId || (legacyRaw ? hashApiKeyId(legacyRaw) : null);
+        if (!normalizedId && akKey && akKey !== "local-no-key") {
+          const prefix = akKey.split("|")[0];
+          if (prefix && prefix !== "local-no-key") {
+            normalizedId = prefix.startsWith("k_") ? prefix : hashApiKeyId(prefix);
+          }
         }
-        stats.byApiKey[akKey].requests += ak.requests || 0;
-        stats.byApiKey[akKey].promptTokens += ak.promptTokens || 0;
-        stats.byApiKey[akKey].completionTokens += ak.completionTokens || 0;
-        stats.byApiKey[akKey].cachedTokens += ak.cachedTokens || 0;
-        stats.byApiKey[akKey].cost += ak.cost || 0;
-        if (dateKey > (stats.byApiKey[akKey].lastUsed || "")) stats.byApiKey[akKey].lastUsed = dateKey;
+        const keyInfo = (normalizedId && apiKeyMap[normalizedId]) || (legacyRaw && apiKeyMap[legacyRaw]) || null;
+        const apiKeyMasked = ak.apiKeyMasked || keyInfo?.masked || (legacyRaw ? maskApiKey(legacyRaw) : null);
+        const keyName = keyInfo?.name || (normalizedId ? (apiKeyMasked || normalizedId) : "Local (No API Key)");
+        const apiKeyKey = normalizedId || "local-no-key";
+        const normalizedAkKey = `${normalizedId || "local-no-key"}|${rawModel}|${provider || "unknown"}`;
+        if (!stats.byApiKey[normalizedAkKey]) {
+          stats.byApiKey[normalizedAkKey] = { requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cost: 0, rawModel, provider: providerDisplayName, apiKeyMasked, keyName, apiKeyKey, lastUsed: dateKey };
+        }
+        stats.byApiKey[normalizedAkKey].requests += ak.requests || 0;
+        stats.byApiKey[normalizedAkKey].promptTokens += ak.promptTokens || 0;
+        stats.byApiKey[normalizedAkKey].completionTokens += ak.completionTokens || 0;
+        stats.byApiKey[normalizedAkKey].cachedTokens += ak.cachedTokens || 0;
+        stats.byApiKey[normalizedAkKey].cost += ak.cost || 0;
+        if (dateKey > (stats.byApiKey[normalizedAkKey].lastUsed || "")) stats.byApiKey[normalizedAkKey].lastUsed = dateKey;
       }
 
       for (const [epKey, ep] of Object.entries(day.byEndpoint || {})) {
@@ -565,9 +608,8 @@ export async function getUsageStats(period = "all") {
         if (stats.byAccount[accountKey] && new Date(ts) > new Date(stats.byAccount[accountKey].lastUsed)) stats.byAccount[accountKey].lastUsed = ts;
       }
 
-      const apiKeyKey = (e.apiKey && typeof e.apiKey === "string")
-        ? `${e.apiKey}|${e.model}|${e.provider || "unknown"}`
-        : "local-no-key";
+      const overlayKeyId = (e.apiKey && typeof e.apiKey === "string") ? hashApiKeyId(e.apiKey) : null;
+      const apiKeyKey = `${overlayKeyId || "local-no-key"}|${e.model}|${e.provider || "unknown"}`;
       if (stats.byApiKey[apiKeyKey] && new Date(ts) > new Date(stats.byApiKey[apiKeyKey].lastUsed)) stats.byApiKey[apiKeyKey].lastUsed = ts;
 
       const endpoint = e.endpoint || "Unknown";
@@ -634,16 +676,16 @@ export async function getUsageStats(period = "all") {
         if (new Date(r.timestamp) > new Date(stats.byAccount[accountKey].lastUsed)) stats.byAccount[accountKey].lastUsed = r.timestamp;
       }
 
-      if (r.apiKey && typeof r.apiKey === "string") {
+      if (r.apiKey && typeof r.apiKey === "string" && r.apiKey.trim()) {
         const apiKeyVal = r.apiKey.trim();
-        const keyInfo = apiKeyMap[apiKeyVal];
+        const apiKeyId = hashApiKeyId(apiKeyVal);
+        const keyInfo = apiKeyMap[apiKeyId] || apiKeyMap[apiKeyVal];
         const apiKeyMasked = maskApiKey(apiKeyVal);
-        const keyName = keyInfo?.name || apiKeyMasked || r.apiKey.slice(0, 8) + "...";
-        // Key by the FULL api key (same as the daily rollup + lastUsed overlay)
-        // — masking here collided all keys sharing a prefix into one bucket.
-        const akKey = `${r.apiKey}|${r.model}|${r.provider || "unknown"}`;
+        const keyName = keyInfo?.name || apiKeyMasked || apiKeyId;
+        // Key by stable opaque SHA-256 prefix (never leaks raw key, never collides on shared prefix).
+        const akKey = `${apiKeyId}|${r.model}|${r.provider || "unknown"}`;
         if (!stats.byApiKey[akKey]) {
-          stats.byApiKey[akKey] = { requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cost: 0, rawModel: r.model, provider: providerDisplayName, apiKeyMasked, keyName, apiKeyKey: apiKeyMasked, lastUsed: r.timestamp };
+          stats.byApiKey[akKey] = { requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cost: 0, rawModel: r.model, provider: providerDisplayName, apiKeyMasked, keyName, apiKeyKey: apiKeyId, lastUsed: r.timestamp };
         }
         const ake = stats.byApiKey[akKey];
         ake.requests++; ake.promptTokens += promptTokens; ake.completionTokens += completionTokens; ake.cachedTokens += cachedTokens; ake.cost += entryCost;

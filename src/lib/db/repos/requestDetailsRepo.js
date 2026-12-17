@@ -45,9 +45,26 @@ let writeBuffer = [];
 let flushTimer = null;
 let isFlushing = false;
 
+function stripQueryString(val) {
+  if (typeof val !== "string" || !val) return val;
+  const idx = val.indexOf("?");
+  return idx >= 0 ? val.slice(0, idx) : val;
+}
+
 function sanitizeHeaders(headers) {
   if (!headers || typeof headers !== "object") return {};
-  const sensitiveKeys = ["authorization", "x-api-key", "cookie", "token", "api-key"];
+  const sensitiveKeys = [
+    "authorization",
+    "x-api-key",
+    "cookie",
+    "set-cookie",
+    "token",
+    "api-key",
+    "secret",
+    "x-9r-ingress",
+    "x-9r-restricted",
+    "x-9r-forwarded-host",
+  ];
   const sanitized = { ...headers };
   for (const key of Object.keys(sanitized)) {
     if (sensitiveKeys.some((s) => key.toLowerCase().includes(s))) delete sanitized[key];
@@ -55,7 +72,22 @@ function sanitizeHeaders(headers) {
   return sanitized;
 }
 
-export const __test__ = { sanitizeHeaders };
+function sanitizeDetailSubObject(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
+  const out = { ...obj };
+  if (out.headers && typeof out.headers === "object") {
+    out.headers = sanitizeHeaders(out.headers);
+  }
+  if (typeof out.endpoint === "string") {
+    out.endpoint = stripQueryString(out.endpoint);
+  }
+  if (typeof out.url === "string") {
+    out.url = stripQueryString(out.url);
+  }
+  return out;
+}
+
+export const __test__ = { sanitizeHeaders, sanitizeDetailSubObject, stripQueryString };
 
 function generateDetailId(model) {
   const timestamp = new Date().toISOString();
@@ -87,7 +119,10 @@ async function flushToDatabase() {
         for (const item of items) {
           if (!item.id) item.id = generateDetailId(item.model);
           if (!item.timestamp) item.timestamp = new Date().toISOString();
-          if (item.request?.headers) item.request.headers = sanitizeHeaders(item.request.headers);
+          const sanitizedRequest = sanitizeDetailSubObject(item.request);
+          const sanitizedProviderRequest = sanitizeDetailSubObject(item.providerRequest);
+          const sanitizedProviderResponse = sanitizeDetailSubObject(item.providerResponse);
+          const sanitizedResponse = sanitizeDetailSubObject(item.response);
 
           const record = {
             id: item.id,
@@ -98,10 +133,10 @@ async function flushToDatabase() {
             status: item.status || null,
             latency: item.latency || {},
             tokens: item.tokens || {},
-            request: truncateField(item.request, config.maxJsonSize),
-            providerRequest: truncateField(item.providerRequest, config.maxJsonSize),
-            providerResponse: truncateField(item.providerResponse, config.maxJsonSize),
-            response: truncateField(item.response, config.maxJsonSize),
+            request: truncateField(sanitizedRequest, config.maxJsonSize),
+            providerRequest: truncateField(sanitizedProviderRequest, config.maxJsonSize),
+            providerResponse: truncateField(sanitizedProviderResponse, config.maxJsonSize),
+            response: truncateField(sanitizedResponse, config.maxJsonSize),
             pxpipe: item.pxpipe || undefined,
           };
 

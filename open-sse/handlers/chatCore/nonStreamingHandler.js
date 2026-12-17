@@ -1,18 +1,21 @@
+import crypto from "node:crypto";
 import { FORMATS } from "../../translator/formats.js";
 import { needsTranslation } from "../../translator/index.js";
 import { openAICompletionToClaudeMessage } from "../../translator/concerns/claudeMessage.js";
 import { ollamaBodyToOpenAI } from "../../translator/response/ollama-to-openai.js";
 import { addBufferToUsage, filterUsageForFormat } from "../../utils/usageTracking.js";
+import { isClientAbortError } from "../../utils/abortUtils.js";
 import { createErrorResult } from "../../utils/error.js";
 import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
 import { parseSSEToOpenAIResponse } from "./sseToJsonHandler.js";
 import { unwrapClineEnvelope } from "../../shared/clineEnvelope.js";
-import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, saveUsageStats, formatDoneLine } from "./requestDetail.js";
+import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, ensureEnforceUsageFallback, saveUsageStats, formatDoneLine, recordStage2ClientCancelUsage } from "./requestDetail.js";
 import { appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
+import { isInRestrictedLogContext, formatSafeErrorForLog } from "../../utils/restrictedLogContext.js";
 
 /**
  * Convert an OpenAI Chat Completions non-streaming response body into the
@@ -234,13 +237,42 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
 /**
  * Handle non-streaming response from provider.
  */
-export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, reqTag, log }) {
+export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, reqTag, log, isRestrictedIngress = false, isEnforceRestricted = false, usageCommitter = null, requestId = null, onPersistError = null, trackPersistPromise = null, clientSignal = null }) {
   trackDone();
+  const restrictedLog = isRestrictedIngress || isEnforceRestricted || isInRestrictedLogContext();
   const contentType = providerResponse.headers.get("content-type") || "";
   let responseBody;
 
+  const handleAbort = (err) => {
+    if (isEnforceRestricted && isClientAbortError(err, clientSignal)) {
+      recordStage2ClientCancelUsage({
+        provider,
+        model,
+        body,
+        connectionId,
+        apiKey,
+        endpoint: clientRawRequest?.endpoint,
+        requestId,
+        usageCommitter,
+        onPersistError,
+        trackPersistPromise,
+      });
+      return createErrorResult(499, "Request aborted");
+    }
+    return null;
+  };
+
   if (contentType.includes("text/event-stream")) {
-    const sseText = await providerResponse.text();
+    let sseText;
+    try {
+      sseText = await providerResponse.text();
+    } catch (err) {
+      const abortRes = handleAbort(err);
+      if (abortRes) return abortRes;
+      appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
+      console.error(`[ChatCore] Failed to read SSE text from ${provider}:`, restrictedLog ? formatSafeErrorForLog(err, null, true) : err.message);
+      return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Failed to read SSE response from ${provider}`);
+    }
     const parsed = parseSSEToOpenAIResponse(sseText, model);
     if (!parsed) {
       appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
@@ -252,15 +284,20 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
         ? upstreamStatus
         : HTTP_STATUS.BAD_GATEWAY;
       appendLog({ status: `FAILED ${status}` });
-      return createErrorResult(status, parsed.error.message || "Upstream SSE stream failed");
+      const errMsg = restrictedLog
+        ? formatSafeErrorForLog(parsed.error.message, status, true)
+        : (parsed.error.message || "Upstream SSE stream failed");
+      return createErrorResult(status, errMsg);
     }
     responseBody = parsed;
   } else {
     try {
       responseBody = await providerResponse.json();
     } catch (err) {
+      const abortRes = handleAbort(err);
+      if (abortRes) return abortRes;
       appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
-      console.error(`[ChatCore] Failed to parse JSON from ${provider}:`, err.message);
+      console.error(`[ChatCore] Failed to parse JSON from ${provider}:`, restrictedLog ? formatSafeErrorForLog(err, null, true) : err.message);
       return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
     }
   }
@@ -275,16 +312,66 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     Promise.resolve()
       .then(onRequestSuccess)
       .catch(err => {
-        console.error("[ChatCore] onRequestSuccess failed:", err?.message || err);
+        console.error("[ChatCore] onRequestSuccess failed:", isInRestrictedLogContext() ? formatSafeErrorForLog(err, null, true) : (err?.message || err));
       });
   }
 
   // Decloak tool_use names once on raw Claude body, before any translation (INPUT side)
   responseBody = decloakToolNames(responseBody, toolNameMap);
 
-  const usage = extractUsageFromResponse(responseBody);
+  const outputTextForFallback = (() => {
+    const msg = responseBody?.choices?.[0]?.message;
+    if (msg) {
+      return [typeof msg.content === "string" ? msg.content : "", typeof msg.reasoning_content === "string" ? msg.reasoning_content : ""].join("");
+    }
+    if (Array.isArray(responseBody?.content)) {
+      return responseBody.content
+        .map((b) => (typeof b?.text === "string" ? b.text : typeof b?.thinking === "string" ? b.thinking : ""))
+        .join("");
+    }
+    // Gemini / Antigravity / Vertex non-streaming candidates
+    const gemParts = (responseBody?.response || responseBody)?.candidates?.[0]?.content?.parts;
+    if (Array.isArray(gemParts)) {
+      return gemParts.map((p) => (typeof p?.text === "string" ? p.text : "")).join("");
+    }
+    // Ollama non-streaming message
+    if (responseBody?.message && typeof responseBody.message === "object") {
+      return [
+        typeof responseBody.message.content === "string" ? responseBody.message.content : "",
+        typeof responseBody.message.thinking === "string" ? responseBody.message.thinking : "",
+      ].join("");
+    }
+    if (Array.isArray(responseBody?.output)) {
+      const outputItemsText = responseBody.output
+        .flatMap((it) => [
+          ...(Array.isArray(it?.content) ? it.content : []),
+          ...(Array.isArray(it?.summary) ? it.summary : []),
+        ])
+        .map((c) => (typeof c?.text === "string" ? c.text : ""))
+        .join("");
+      if (outputItemsText) return outputItemsText;
+    }
+    if (typeof responseBody?.output_text === "string") return responseBody.output_text;
+    return "";
+  })();
+  const usage = ensureEnforceUsageFallback(extractUsageFromResponse(responseBody), body, outputTextForFallback, isEnforceRestricted);
   appendLog({ tokens: usage, status: "200 OK" });
-  saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
+  const persistP = saveUsageStats({
+    provider,
+    model,
+    tokens: usage,
+    connectionId,
+    apiKey,
+    endpoint: clientRawRequest?.endpoint,
+    silent: true,
+    status: "success",
+    requestId,
+    usageCallId: isEnforceRestricted ? crypto.randomUUID() : null,
+    isEnforceRestricted,
+    usageCommitter,
+    onPersistError,
+  });
+  trackPersistPromise?.(persistP);
   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
   const translatedResponse = needsTranslation(targetFormat, sourceFormat)
@@ -319,7 +406,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     }
   }
 
-  if (translatedResponse?.usage) {
+  if (translatedResponse?.usage && !isEnforceRestricted) {
     translatedResponse.usage = filterUsageForFormat(addBufferToUsage(translatedResponse.usage), sourceFormat);
   }
 
@@ -351,8 +438,8 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     },
     pxpipe,
     status: "success"
-  }, { endpoint: clientRawRequest?.endpoint || null })).catch(err => {
-    console.error("[RequestDetail] Failed to save:", err.message);
+  }, { endpoint: clientRawRequest?.endpoint || null }, { isRestrictedIngress: restrictedLog })).catch(err => {
+    console.error("[RequestDetail] Failed to save:", restrictedLog ? formatSafeErrorForLog(err, null, true) : err.message);
   });
 
   return {

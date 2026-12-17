@@ -1,5 +1,10 @@
 import { handleChat } from "@/sse/handlers/chat.js";
 import { initTranslators } from "open-sse/translator/index.js";
+import {
+  handleRestrictedOptions,
+  withRestrictedIngressRoute,
+} from "@/lib/security/restrictedIngress/routeGuard.js";
+import { validateRestrictedChatPayload } from "@/lib/security/restrictedIngress/payloadValidator.js";
 
 let initialized = false;
 
@@ -16,20 +21,18 @@ async function ensureInitialized() {
 /**
  * Handle CORS preflight
  */
-export async function OPTIONS() {
-  return new Response(null, {
-    headers: {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "*"
-    }
+export async function OPTIONS(request) {
+  return handleRestrictedOptions(request, "GET, POST, OPTIONS");
+}
+
+export async function POST(request) {
+  await ensureInitialized();
+
+  return withRestrictedIngressRoute({
+    request,
+    defaultPathname: "/v1/chat/completions",
+    validatePayload: (body) => validateRestrictedChatPayload(body),
+    runBaseline: () => handleChat(request),
+    runRestricted: (restrictedOptions) => handleChat(request, null, restrictedOptions),
   });
 }
-
-export async function POST(request) {  
-  // Fallback to local handling
-  await ensureInitialized();
-  
-  return await handleChat(request);
-}
-

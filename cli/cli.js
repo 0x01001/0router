@@ -571,15 +571,18 @@ function openBrowser(url) {
 }
 
 // Find standalone server (bundled in bin/app for published package).
-// Prefer custom-server.js (injects real socket IP) when present.
+// Both custom-server.js and restricted-ingress-core.cjs are mandatory for
+// Layer 1 peer/ingress enforcement; fail fast rather than falling back to server.js.
 const standaloneDir = path.join(__dirname, "app");
 const customServerPath = path.join(standaloneDir, "custom-server.js");
-const serverPath = fs.existsSync(customServerPath)
-  ? customServerPath
-  : path.join(standaloneDir, "server.js");
+const restrictedCorePath = path.join(standaloneDir, "restricted-ingress-core.cjs");
+const serverPath = customServerPath;
 
-if (!fs.existsSync(serverPath)) {
-  console.error("Error: Standalone build not found.");
+if (!fs.existsSync(customServerPath) || !fs.existsSync(restrictedCorePath)) {
+  const missing = [];
+  if (!fs.existsSync(customServerPath)) missing.push("custom-server.js");
+  if (!fs.existsSync(restrictedCorePath)) missing.push("restricted-ingress-core.cjs");
+  console.error(`Error: Standalone build is incomplete — missing ${missing.join(", ")} in ${standaloneDir}.`);
   console.error("Please run 'npm run build:cli' first.");
   process.exit(1);
 }

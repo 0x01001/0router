@@ -56,9 +56,10 @@ function Write-Step {
 
 function Assert-BuiltBundle {
   $customServer = Join-Path $SourceApp "custom-server.js"
-  if (-not (Test-Path $customServer)) {
+  $restrictedCore = Join-Path $SourceApp "restricted-ingress-core.cjs"
+  if (-not (Test-Path $customServer) -or -not (Test-Path $restrictedCore)) {
     throw @"
-No build found at cli\app.
+No complete build found at cli\app (missing custom-server.js or restricted-ingress-core.cjs).
 Run 'scripts\build-windows.ps1' first or use 'make deploy' (build + deploy in one step).
 "@
   }

@@ -1,3 +1,5 @@
+import { isInRestrictedLogContext } from "./restrictedLogContext.js";
+
 // Check if running in Node.js environment (has fs module)
 const isNode = typeof process !== "undefined" && process.versions?.node && typeof window === "undefined";
 
@@ -69,29 +71,44 @@ function writeJsonFile(sessionPath, filename, data) {
   }
 }
 
-// Mask sensitive data in headers (DISABLED - keep full token for testing)
-function maskSensitiveHeaders(headers) {
-  if (!headers) return {};
-  return { ...headers };
-  
-  // Old masking code (disabled):
-  // const masked = { ...headers };
-  // const sensitiveKeys = ["authorization", "x-api-key", "cookie", "token"];
-  // 
-  // for (const key of Object.keys(masked)) {
-  //   const lowerKey = key.toLowerCase();
-  //   if (sensitiveKeys.some(sk => lowerKey.includes(sk))) {
-  //     const value = masked[key];
-  //     if (value && value.length > 20) {
-  //       masked[key] = value.slice(0, 10) + "..." + value.slice(-5);
-  //     }
-  //   }
-  // }
-  // return masked;
+function stripUrlQuery(url) {
+  if (typeof url !== "string" || !url) return url;
+  const idx = url.indexOf("?");
+  return idx >= 0 ? url.slice(0, idx) : url;
+}
+
+// Mask sensitive data in headers
+export function maskSensitiveHeaders(headers) {
+  if (!headers || typeof headers !== "object") return {};
+  const entries = typeof headers.entries === "function"
+    ? Object.fromEntries(headers.entries())
+    : { ...headers };
+  const sensitiveKeys = [
+    "authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "api-key",
+    "cookie",
+    "set-cookie",
+    "token",
+    "secret",
+    "x-9r-",
+  ];
+  const masked = {};
+  for (const [key, value] of Object.entries(entries)) {
+    const lowerKey = key.toLowerCase();
+    if (sensitiveKeys.some((sk) => lowerKey.includes(sk))) {
+      const str = typeof value === "string" ? value : String(value ?? "");
+      masked[key] = str.length > 20 ? `${str.slice(0, 6)}...${str.slice(-4)}` : "***";
+    } else {
+      masked[key] = value;
+    }
+  }
+  return masked;
 }
 
 // No-op logger when logging is disabled
-function createNoOpLogger() {
+export function createNoOpLogger() {
   return {
     sessionPath: null,
     logClientRawRequest() {},
@@ -115,8 +132,8 @@ function createNoOpLogger() {
  * @returns {Promise<object>} Promise that resolves to logger object with methods to log each stage
  */
 export async function createRequestLogger(sourceFormat, targetFormat, model) {
-  // Return no-op logger if logging is disabled
-  if (!LOGGING_ENABLED) {
+  // Return no-op logger if logging is disabled or inside a restricted-ingress context
+  if (!LOGGING_ENABLED || isInRestrictedLogContext()) {
     return createNoOpLogger();
   }
   
@@ -157,7 +174,7 @@ export async function createRequestLogger(sourceFormat, targetFormat, model) {
     logTargetRequest(url, headers, body) {
       writeJsonFile(sessionPath, "4_req_target.json", {
         timestamp: new Date().toISOString(),
-        url,
+        url: stripUrlQuery(url),
         headers: maskSensitiveHeaders(headers),
         body
       });
@@ -170,7 +187,7 @@ export async function createRequestLogger(sourceFormat, targetFormat, model) {
         timestamp: new Date().toISOString(),
         status,
         statusText,
-        headers: headers ? (typeof headers.entries === "function" ? Object.fromEntries(headers.entries()) : headers) : {},
+        headers: maskSensitiveHeaders(headers),
         body
       });
     },
@@ -232,7 +249,7 @@ export async function createRequestLogger(sourceFormat, targetFormat, model) {
 export function logRequest() {}
 export function logResponse() {}
 export function logError(provider, { error, url, model, requestBody }) {
-  if (!fs || !LOGS_DIR) return;
+  if (!fs || !LOGS_DIR || isInRestrictedLogContext()) return;
   
   try {
     if (!fs.existsSync(LOGS_DIR)) {
@@ -247,7 +264,7 @@ export function logError(provider, { error, url, model, requestBody }) {
       type: "error",
       provider,
       model,
-      url,
+      url: stripUrlQuery(url),
       error: error?.message || String(error),
       stack: error?.stack,
       requestBody

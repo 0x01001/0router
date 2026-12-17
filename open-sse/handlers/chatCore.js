@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
 import { translateRequest } from "../translator/index.js";
 import { AntigravityInlineDataError } from "../translator/errors.js";
@@ -6,7 +7,9 @@ import { FORMATS } from "../translator/formats.js";
 import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
 import { createStreamController } from "../utils/streamHandler.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
-import { createRequestLogger } from "../utils/requestLogger.js";
+import { createRequestLogger, createNoOpLogger } from "../utils/requestLogger.js";
+import { isInRestrictedLogContext, formatSafeErrorForLog } from "../utils/restrictedLogContext.js";
+import { isClientAbortError } from "../utils/abortUtils.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
 import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
@@ -16,7 +19,7 @@ import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
 import { getExecutor } from "../executors/index.js";
 import { supportsGrokCliReasoningEffort } from "../config/grokCli.js";
-import { buildRequestDetail, extractRequestConfig } from "./chatCore/requestDetail.js";
+import { buildRequestDetail, extractRequestConfig, recordStage2ClientCancelUsage } from "./chatCore/requestDetail.js";
 import { handleForcedSSEToJson } from "./chatCore/sseToJsonHandler.js";
 import { handleNonStreamingResponse } from "./chatCore/nonStreamingHandler.js";
 import { handleStreamingResponse, buildOnStreamComplete } from "./chatCore/streamingHandler.js";
@@ -63,7 +66,26 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
+function stripSensitiveHeadersForRestrictedIngress(headers) {
+  if (!headers || typeof headers !== "object") return {};
+  const out = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = String(k).toLowerCase();
+    if (
+      lower.startsWith("x-9r-") ||
+      lower === "authorization" ||
+      lower === "cookie" ||
+      lower === "x-api-key" ||
+      lower === "x-goog-api-key"
+    ) {
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, isRestrictedIngress = false, isEnforceRestricted = false, skipRemoteImagePrefetch = false, clientSignal = null, usageCommitter = null, requestId = null, onPersistError = null, trackPersistPromise = null }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -78,9 +100,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   const sourceFormat = sourceFormatOverride || detectFormat(body);
 
-  // Check for bypass patterns (warmup, skip, cc naming)
-  const bypassResponse = handleBypassRequest(body, model, userAgent, ccFilterNaming);
-  if (bypassResponse) return bypassResponse;
+  // Check for bypass patterns (warmup, skip, cc naming) — disabled on enforce restricted ingress
+  if (!isEnforceRestricted) {
+    const bypassResponse = handleBypassRequest(body, model, userAgent, ccFilterNaming);
+    if (bypassResponse) return bypassResponse;
+  }
 
   const alias = PROVIDER_ID_TO_ALIAS[provider] || provider;
   const modelTargetFormat = getModelTargetFormat(alias, model);
@@ -114,9 +138,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   if (useTransport && credentials) credentials.runtimeTransport = useTransport;
   const stripList = getModelStrip(alias, model);
 
-  // Inject provider-level thinking config override (only if client hasn't set)
+  // Inject provider-level thinking config override (only if client hasn't set; skipped on enforce restricted ingress)
   // on/off → extended type (body.thinking), none/low/medium/high → effort type (body.reasoning_effort)
-  if (providerThinking?.mode && providerThinking.mode !== "auto") {
+  if (!isEnforceRestricted && providerThinking?.mode && providerThinking.mode !== "auto") {
     const mode = providerThinking.mode;
     if (mode === "on" && !body.thinking) {
       console.log("Injecting provider-level thinking config override: on");
@@ -157,7 +181,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // DeepSeek-TUI: interactive TUI panel sends stream:true and needs SSE.
   // Non-interactive mode (-p flag) sends without stream and can't parse SSE.
   // Only force non-streaming when client didn't explicitly request it.
-  const detectedTool = detectClientTool(clientRawRequest?.headers || {}, body);
+  const detectedTool = isEnforceRestricted ? null : detectClientTool(clientRawRequest?.headers || {}, body);
   if (detectedTool === "deepseek-tui" && body.stream !== true) stream = false;
 
   // Check client Accept header preference for non-streaming requests
@@ -169,18 +193,26 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     stream = false;
   }
 
-  const reqLogger = await createRequestLogger(sourceFormat, targetFormat, model);
+  const restrictedLog = isRestrictedIngress || isInRestrictedLogContext();
+  const reqLogger = restrictedLog
+    ? createNoOpLogger()
+    : await createRequestLogger(sourceFormat, targetFormat, model);
   if (clientRawRequest) reqLogger.logClientRawRequest(clientRawRequest.endpoint, clientRawRequest.body, clientRawRequest.headers);
   reqLogger.logRawRequest(body);
   log?.debug?.("FORMAT", `${sourceFormat} → ${targetFormat} | stream=${stream}`);
 
   // Native passthrough: CLI tool and provider are the same ecosystem
-  // Skip all translation/normalization — only model and Bearer are swapped
-  const clientTool = detectClientTool(clientRawRequest?.headers || {}, body);
-  const passthrough = isNativePassthrough(clientTool, provider);
+  // Skip all translation/normalization — only model and Bearer are swapped (disabled on enforce restricted ingress)
+  const clientTool = isEnforceRestricted ? null : detectClientTool(clientRawRequest?.headers || {}, body);
+  const passthrough = isEnforceRestricted ? false : isNativePassthrough(clientTool, provider);
 
   // Expose raw client headers to translators/executors for session-id resolution
-  if (credentials) credentials.rawHeaders = clientRawRequest?.headers || {};
+  // On restricted ingress (all modes), strip internal x-9r-* and auth/cookie headers first.
+  if (credentials) {
+    credentials.rawHeaders = isRestrictedIngress
+      ? stripSensitiveHeadersForRestrictedIngress(clientRawRequest?.headers)
+      : (clientRawRequest?.headers || {});
+  }
 
   // Auto-strip media blocks the model can't read (vision/audio/pdf) before translation.
   if (!passthrough) {
@@ -189,10 +221,18 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       log?.debug?.("MODALITY", `stripped unsupported media for ${provider}/${model}`);
     }
     // Convert remote image URLs to base64 for targets that can't fetch URLs.
-    try {
-      const n = await prefetchRemoteImages(body, sourceFormat, targetFormat, { signal: undefined });
-      if (n > 0) log?.debug?.("MODALITY", `prefetched ${n} remote image(s) for ${targetFormat}`);
-    } catch (e) { log?.warn?.("MODALITY", `image prefetch failed: ${e.message}`); }
+    // Disabled on restricted ingress (log & enforce) to prevent SSRF.
+    if (!skipRemoteImagePrefetch) {
+      try {
+        const n = await prefetchRemoteImages(body, sourceFormat, targetFormat, { signal: clientSignal || undefined });
+        if (n > 0) log?.debug?.("MODALITY", `prefetched ${n} remote image(s) for ${targetFormat}`);
+      } catch (e) {
+        if (isClientAbortError(e, clientSignal)) {
+          return createErrorResult(499, "Request aborted");
+        }
+        log?.warn?.("MODALITY", `image prefetch failed: ${e.message}`);
+      }
+    }
   }
 
   let translatedBody;
@@ -359,7 +399,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       if (onDisconnect) onDisconnect(reason);
     },
     onError: () => trackPendingRequest(model, provider, connectionId, false),
-    log, provider, model, reqTag
+    log, provider, model, reqTag,
+    immediateAbort: isEnforceRestricted,
+    clientSignal,
   });
 
   const proxyOptions = {
@@ -399,12 +441,45 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     log?.debug?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | no_proxy=${proxyOptions.connectionNoProxy}`);
   }
 
+  // Helper for Stage 2 (Mốc 2) client_cancel billing: after fetch started, before SSE transform
+  let fetchStarted = false;
+  let stage2CancelRecorded = false;
+  const recordStage2ClientCancel = () => {
+    if (!isEnforceRestricted || !fetchStarted || stage2CancelRecorded) return;
+    stage2CancelRecorded = true;
+    recordStage2ClientCancelUsage({
+      provider,
+      model,
+      body,
+      connectionId,
+      apiKey,
+      endpoint: clientRawRequest?.endpoint,
+      requestId,
+      usageCommitter,
+      onPersistError,
+      trackPersistPromise,
+    });
+  };
+
+  const abortEarly = (shouldRecordStage2 = false) => {
+    trackPendingRequest(model, provider, connectionId, false, true);
+    streamController?.handleComplete?.();
+    if (shouldRecordStage2) {
+      recordStage2ClientCancel();
+    }
+    return createErrorResult(499, "Request aborted");
+  };
+
   // Execute request
   let providerResponse, providerUrl, providerHeaders, finalBody;
   // Most executors return their registry format. Cursor AgentService is an
   // exception: it is decoded by the executor into OpenAI-compatible output.
   let providerResponseFormat = targetFormat;
   try {
+    if (clientSignal?.aborted || streamController?.signal?.aborted) {
+      return abortEarly(false);
+    }
+    fetchStarted = true;
     const result = await executor.execute({
       model,
       body: translatedBody,
@@ -413,7 +488,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       credentials,
       providerSessionId: sessionSeed,
       clientTool,
-      signal: streamController.signal,
+      signal: streamController?.signal,
       log,
       proxyOptions,
       providerOverrides,
@@ -429,28 +504,35 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
     reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
   } catch (error) {
+    const aborted = isClientAbortError(error, clientSignal) || Boolean(streamController?.signal?.aborted);
     trackPendingRequest(model, provider, connectionId, false, true);
-    appendRequestLog({ model, provider, connectionId, status: `FAILED ${error.name === "AbortError" ? 499 : HTTP_STATUS.BAD_GATEWAY}` }).catch(() => { });
+    appendRequestLog({ model, provider, connectionId, status: `FAILED ${aborted ? 499 : HTTP_STATUS.BAD_GATEWAY}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
       latency: { ttft: 0, total: Date.now() - requestStartTime },
       tokens: { prompt_tokens: 0, completion_tokens: 0 },
       request: extractRequestConfig(body, stream),
       providerRequest: translatedBody || null,
-      response: { error: error.message || String(error), status: error.name === "AbortError" ? 499 : 502, thinking: null },
+      response: { error: error.message || String(error), status: aborted ? 499 : 502, thinking: null },
       pxpipe: pxpipeSummary,
       status: "error"
-    })).catch(() => { });
+    }, {}, { isRestrictedIngress: restrictedLog })).catch(() => { });
 
-    if (error.name === "AbortError") {
-      streamController.handleError(error);
+    if (aborted) {
+      streamController?.handleError?.(error);
+      if (isClientAbortError(error, clientSignal)) {
+        recordStage2ClientCancel();
+      }
       return createErrorResult(499, "Request aborted");
     }
+    streamController?.handleComplete?.();
     const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
+    const safeErrMsg = restrictedLog ? formatSafeErrorForLog(error, HTTP_STATUS.BAD_GATEWAY, true) : errMsg;
     if (log?.errorLine) {
-      log.errorLine(reqTag, "✗", `ERROR 502 · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
+      const detail = restrictedLog ? safeErrMsg : `${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`;
+      log.errorLine(reqTag, "✗", `ERROR 502 · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${detail}`);
     }
-    return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);
+    return createErrorResult(HTTP_STATUS.BAD_GATEWAY, safeErrMsg);
   }
 
   // Handle 401/403 - try token refresh (skip for noAuth providers)
@@ -467,7 +549,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
           credentials.refreshToken = result.refreshToken;
         }
         return result;
-      }, 3, log);
+      }, 3, log, streamController?.signal);
+      if (streamController?.signal?.aborted || clientSignal?.aborted) {
+        return abortEarly(false);
+      }
       if (newCredentials?.accessToken || newCredentials?.copilotToken) {
         if (log?.line) log.line(reqTag, "🔑", `TOKEN REFRESHED · ${provider}/${model}`);
         Object.assign(credentials, newCredentials);
@@ -483,7 +568,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
             credentials,
             providerSessionId: sessionSeed,
             clientTool,
-            signal: streamController.signal,
+            signal: streamController?.signal,
             log,
             proxyOptions,
             providerOverrides,
@@ -495,18 +580,27 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
             providerUrl = retryResult.url;
             providerResponseFormat = retryResult.responseFormat || targetFormat;
           }
-        } catch { log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`); }
+        } catch (retryErr) {
+          if (isClientAbortError(retryErr, clientSignal) || streamController?.signal?.aborted) {
+            return abortEarly(isClientAbortError(retryErr, clientSignal));
+          }
+          log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`);
+        }
       } else {
         log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh failed`);
       }
     } catch (e) {
-      log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh threw: ${e.message}`);
+      if (isClientAbortError(e, clientSignal) || streamController?.signal?.aborted) {
+        return abortEarly(false);
+      }
+      log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh threw: ${restrictedLog ? formatSafeErrorForLog(e, null, true) : e.message}`);
     }
   }
 
   // Provider returned error
   if (!providerResponse.ok) {
     trackPendingRequest(model, provider, connectionId, false, true);
+    streamController?.handleComplete?.();
     const { statusCode, message, resetsAtMs, lockAll } = await parseUpstreamError(providerResponse, executor);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
@@ -518,18 +612,23 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       response: { error: message, status: statusCode, thinking: null },
       pxpipe: pxpipeSummary,
       status: "error"
-    })).catch(() => { });
+    }, {}, { isRestrictedIngress: restrictedLog })).catch(() => { });
 
     const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
+    const safeErrMsg = restrictedLog ? formatSafeErrorForLog(message, statusCode, true) : errMsg;
     if (log?.errorLine) {
-      const urlStr = providerUrl ? `\n    URL: ${providerUrl}` : "";
-      log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
+      const safeUrl = providerUrl ? String(providerUrl).split("?")[0] : "";
+      const urlStr = safeUrl ? `\n    URL: ${safeUrl}` : "";
+      log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${safeErrMsg}`);
     }
     reqLogger.logError(new Error(message), finalBody || translatedBody);
-    return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers), lockAll);
+    return createErrorResult(statusCode, safeErrMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers), lockAll);
   }
 
-  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log };
+  const sharedCtx = {
+    provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log,
+    isRestrictedIngress: restrictedLog, isEnforceRestricted, usageCommitter, requestId, onPersistError, trackPersistPromise, clientSignal,
+  };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
 
@@ -539,13 +638,13 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // this path — handleForcedSSEToJson returns null when the body is not SSE.
   if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
     const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog });
-    if (result) { streamController.handleComplete(); return result; }
+    if (result) { streamController?.handleComplete?.(); return result; }
   }
 
   // True non-streaming response
   if (!stream) {
     const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
-    streamController.handleComplete();
+    streamController?.handleComplete?.();
     return result;
   }
 

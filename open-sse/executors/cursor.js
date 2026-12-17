@@ -14,14 +14,32 @@ import {
 import { buildCursorHeaders } from "../utils/cursorChecksum.js";
 import { shouldPromoteThinkingToContent, visibleContentFromThinking } from "../utils/cursorModel.js";
 import { resolveCursorModels, resolveAutoModelSelection } from "../services/cursorModels.js";
-import { estimateUsage } from "../utils/usageTracking.js";
+import { estimateUsage, estimateInputTokens, estimateOutputTokens } from "../utils/usageTracking.js";
+import { isInRestrictedLogContext } from "../utils/restrictedLogContext.js";
 import { SSE_DONE, SSE_HEADERS } from "../utils/sseConstants.js";
 import { chatChunkSse, sseChunk } from "../utils/sse.js";
 import { FORMATS } from "../translator/formats.js";
 import { ROLE, OPENAI_BLOCK } from "../translator/schema/index.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
+import { abortableSleep, createAbortError, isClientAbortError } from "../utils/abortUtils.js";
 import zlib from "zlib";
 import crypto from "crypto";
+
+// Unbuffered usage estimation inside restricted-ingress contexts (avoids +2000 BUFFER_TOKENS inflation);
+// keeps baseline estimateUsage() intact on localhost.
+function estimateCursorUsage(body, outputLen) {
+  if (isInRestrictedLogContext()) {
+    const prompt_tokens = Math.max(1, estimateInputTokens(body));
+    const completion_tokens = estimateOutputTokens(outputLen);
+    return {
+      prompt_tokens,
+      completion_tokens,
+      total_tokens: prompt_tokens + completion_tokens,
+      estimated: true,
+    };
+  }
+  return estimateUsage(body, outputLen, FORMATS.OPENAI);
+}
 
 // Detect cloud environment
 const isCloudEnv = () => {
@@ -563,18 +581,30 @@ export class CursorExecutor extends BaseExecutor {
     const HTTP2_TIMEOUT_MS = 60000; // 60s max — prevent hung sessions
 
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(createAbortError(signal.reason));
+        return;
+      }
+
       const urlObj = new URL(url);
       const client = http2.connect(`https://${urlObj.host}`);
       const chunks = [];
       let responseHeaders = {};
       let settled = false;
+      let onAbort = null;
+      let req = null;
 
-      // Ensure client is always closed on settle
+      // Ensure client is always closed and abort listener cleaned up on settle
       const finish = (fn) => (...args) => {
         if (settled) return;
         settled = true;
         clearTimeout(hangTimeout);
-        client.close();
+        if (signal && onAbort) {
+          signal.removeEventListener("abort", onAbort);
+          onAbort = null;
+        }
+        try { req?.destroy(); } catch {}
+        try { client.close(); } catch {}
         fn(...args);
       };
 
@@ -585,7 +615,7 @@ export class CursorExecutor extends BaseExecutor {
 
       client.on("error", finish(reject));
 
-      const req = client.request({
+      req = client.request({
         ":method": "POST",
         ":path": urlObj.pathname,
         ":authority": urlObj.host,
@@ -605,7 +635,11 @@ export class CursorExecutor extends BaseExecutor {
       req.on("error", finish(reject));
 
       if (signal) {
-        const onAbort = finish(() => reject(new Error("Request aborted")));
+        onAbort = finish(() => reject(createAbortError(signal.reason)));
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
         signal.addEventListener("abort", onAbort, { once: true });
       }
 
@@ -622,6 +656,9 @@ export class CursorExecutor extends BaseExecutor {
     if (!http2) {
       throw new Error("HTTP/2 is required for Cursor AgentService (endpoint is h2-only)");
     }
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
 
     const urlObj = new URL(url);
     const client = http2.connect(`https://${urlObj.host}`);
@@ -630,6 +667,8 @@ export class CursorExecutor extends BaseExecutor {
     let ended = false;
     let streamError = null;
     let req = null;
+    let rejectHeaders = null;
+    let onAbort = null;
 
     const wake = (result) => {
       if (!waiting) return;
@@ -642,10 +681,19 @@ export class CursorExecutor extends BaseExecutor {
       if (streamError) return;
       streamError = error;
       ended = true;
+      if (rejectHeaders) {
+        const r = rejectHeaders;
+        rejectHeaders = null;
+        r(error);
+      }
       wake(null);
     };
 
     const close = () => {
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+        onAbort = null;
+      }
       try { req?.destroy(); } catch {}
       try { client.close(); } catch {}
     };
@@ -670,25 +718,34 @@ export class CursorExecutor extends BaseExecutor {
       wake({ value: undefined, done: true });
     });
 
-    if (signal) {
-      const onAbort = () => {
-        fail(new Error("Request aborted"));
-        close();
-      };
-      if (signal.aborted) onAbort();
-      else signal.addEventListener("abort", onAbort, { once: true });
-    }
-
     const responseHeaders = new Promise((resolve, reject) => {
-      const onEarlyError = (error) => reject(error);
+      if (streamError) {
+        reject(streamError);
+        return;
+      }
+      rejectHeaders = reject;
+      const onEarlyError = (error) => {
+        rejectHeaders = null;
+        reject(error);
+      };
       client.once("error", onEarlyError);
       req.once("error", onEarlyError);
       req.once("response", (hdrs) => {
+        rejectHeaders = null;
         client.off("error", onEarlyError);
         req.off("error", onEarlyError);
         resolve(hdrs);
       });
     });
+
+    if (signal) {
+      onAbort = () => {
+        fail(createAbortError(signal.reason));
+        close();
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     return {
       responseHeaders,
@@ -728,6 +785,10 @@ export class CursorExecutor extends BaseExecutor {
     const url = `${agentEndpoint}${AGENT_RUN_PATH}`;
     const headers = this.buildHeaders(credentials);
     const requestController = new AbortController();
+    if (signal?.aborted) {
+      requestController.abort(signal.reason);
+      throw createAbortError(signal.reason);
+    }
     if (signal?.addEventListener) {
       signal.addEventListener("abort", () => requestController.abort(signal.reason), { once: true });
     }
@@ -781,6 +842,9 @@ export class CursorExecutor extends BaseExecutor {
       };
       let session;
       try {
+        if (requestController.signal.aborted) {
+          throw createAbortError(requestController.signal.reason);
+        }
         let responseHeaders;
         try {
           const messages = attempt ? tailOnlyCursorMessages(originalMessages) : originalMessages;
@@ -811,7 +875,7 @@ export class CursorExecutor extends BaseExecutor {
           });
           return;
         }
-        if (attempt) await new Promise((resolve) => setTimeout(resolve, CURSOR_EMPTY_TURN_RETRY_DELAY_MS));
+        if (attempt) await abortableSleep(CURSOR_EMPTY_TURN_RETRY_DELAY_MS, requestController.signal);
 
         while (!finished) {
           const { done, value } = await session.read();
@@ -1011,7 +1075,7 @@ export class CursorExecutor extends BaseExecutor {
           created,
           model,
           choices: [{ index: 0, message, finish_reason: finishReason }],
-          usage: estimateUsage(body, content.length, FORMATS.OPENAI),
+          usage: estimateCursorUsage(body, content.length + (reasoning ? reasoning.length : 0)),
         }), { headers: { "Content-Type": "application/json" } }),
         url,
         headers,
@@ -1121,6 +1185,7 @@ export class CursorExecutor extends BaseExecutor {
       try {
         return await this.executeAgent({ model, body, stream, credentials, signal, log, proxyOptions });
       } catch (error) {
+        if (signal?.aborted || isClientAbortError(error, signal)) throw error;
         return {
           response: new Response(JSON.stringify({
             error: { message: error.message, type: "connection_error", code: "" },
@@ -1163,6 +1228,7 @@ export class CursorExecutor extends BaseExecutor {
 
       return { response: transformedResponse, url, headers, transformedBody: body };
     } catch (error) {
+      if (signal?.aborted || isClientAbortError(error, signal)) throw error;
       const errorResponse = new Response(JSON.stringify({
         error: {
           message: error.message,
@@ -1322,7 +1388,7 @@ export class CursorExecutor extends BaseExecutor {
       message.tool_calls = toolCalls;
     }
 
-    const usage = estimateUsage(body, finalContent.length, FORMATS.OPENAI);
+    const usage = estimateCursorUsage(body, finalContent.length);
 
     const completion = {
       id: responseId,
@@ -1545,7 +1611,7 @@ export class CursorExecutor extends BaseExecutor {
       chunks.push(chatChunkSse({ id: responseId, created, model, delta: { role: "assistant", content: "" } }));
     }
 
-    const usage = estimateUsage(body, totalContent.length, FORMATS.OPENAI);
+    const usage = estimateCursorUsage(body, totalContent.length);
 
     chunks.push(
       `data: ${JSON.stringify({

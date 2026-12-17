@@ -95,6 +95,52 @@ export async function checkKeyLimits(record, now = new Date()) {
 }
 
 /**
+ * Single DB lookup for a given API key: checks existence, isActive, limits
+ * (expired/quota), and restricted access in one query without calling
+ * validateApiKey() separately (which would hide 401 key_expired).
+ */
+export async function resolveKeyAccessByApiKey(apiKey, now = new Date()) {
+  if (!apiKey) {
+    return { found: false, active: false, record: null, keyAccess: null };
+  }
+  const record = await getApiKeyByKey(apiKey);
+  if (!record) {
+    return { found: false, active: false, record: null, keyAccess: null };
+  }
+  if (!record.isActive) {
+    return { found: true, active: false, record, keyAccess: null };
+  }
+  const denied = await checkKeyLimits(record, now);
+  const restricted = !!record.access?.restricted;
+  const keyAccess = (!restricted && !denied)
+    ? null
+    : {
+        keyId: record.id,
+        keyName: record.name || record.id,
+        restricted,
+        denied,
+        allow: record.access?.allow || [],
+        _sets: null,
+      };
+  return { found: true, active: true, record, keyAccess };
+}
+
+/**
+ * Create a synthetic restricted keyAccess context for env-based model allowlists
+ * (RESTRICTED_INGRESS_ALLOWED_*MODELS) with 100% enforceKeyAccess parity.
+ */
+export function createSyntheticKeyAccessContext(allowList, keyName = "restricted-ingress-env") {
+  return {
+    keyId: "__restricted_ingress_env__",
+    keyName,
+    restricted: true,
+    denied: null,
+    allow: Array.isArray(allowList) ? allowList : [],
+    _sets: null,
+  };
+}
+
+/**
  * Access context for the request's key, or null when the request is
  * unrestricted and within limits (no key, unknown key, or an unrestricted key
  * that is neither expired nor over its limit). `denied` is the limit Response
@@ -121,9 +167,11 @@ export async function getKeyAccessContext(request) {
 
 // Resolve the allow list once per request: combo names, resolved model ids,
 // and resolved provider ids (for provider-as-model kinds).
-async function getAllowSets(ctx) {
+// Optional `combosSnapshot` lets callers reuse a single getCombos() call.
+export async function getAllowSets(ctx, combosSnapshot = null) {
   if (ctx._sets) return ctx._sets;
-  const comboNames = new Set((await getCombos()).map((c) => lower(c.name)));
+  const combosList = Array.isArray(combosSnapshot) ? combosSnapshot : await getCombos();
+  const comboNames = new Set(combosList.map((c) => lower(c.name)));
   const combos = new Set();
   const models = new Set();
   const providers = new Set();
@@ -141,8 +189,8 @@ async function getAllowSets(ctx) {
   return ctx._sets;
 }
 
-async function isModelStringAllowed(ctx, requested) {
-  const sets = await getAllowSets(ctx);
+async function isModelStringAllowed(ctx, requested, combosSnapshot = null) {
+  const sets = await getAllowSets(ctx, combosSnapshot);
   const info = await getModelInfo(requested);
   // provider null ⇔ an existing combo with no members (routes nowhere).
   if (!info?.provider) return sets.combos.has(lower(requested));
@@ -159,16 +207,22 @@ export function keyAccessDeniedResponse(ctx, requested) {
  * Call with the requested string BEFORE combo expansion.
  * @returns {Promise<Response|null>} a 403 Response, or null when allowed.
  */
-export async function enforceKeyAccess(ctx, requested) {
+export async function enforceKeyAccess(ctx, requested, combosSnapshot = null) {
   if (!ctx) return null;
   if (ctx.denied) return ctx.denied;
   if (!ctx.restricted) return null;
   if (typeof requested !== "string" || !requested) return keyAccessDeniedResponse(ctx, String(requested ?? ""));
-  const sets = await getAllowSets(ctx);
-  const comboModels = await getComboModels(requested);
+  const sets = await getAllowSets(ctx, combosSnapshot);
+  const comboModels = Array.isArray(combosSnapshot)
+    ? (() => {
+        if (requested.includes("/")) return null;
+        const found = combosSnapshot.find((c) => c.name === requested);
+        return found && Array.isArray(found.models) && found.models.length > 0 ? found.models : null;
+      })()
+    : await getComboModels(requested);
   const allowed = comboModels
     ? sets.combos.has(lower(requested))
-    : await isModelStringAllowed(ctx, requested);
+    : await isModelStringAllowed(ctx, requested, combosSnapshot);
   return allowed ? null : keyAccessDeniedResponse(ctx, requested);
 }
 

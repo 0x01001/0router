@@ -3,6 +3,7 @@ import { PROVIDERS } from "../config/providers.js";
 import { buildCommandCodeHeaders } from "../shared/commandCodeHeaders.js";
 import { commandCodeToOpenAIResponse } from "../translator/response/commandcode-to-openai.js";
 import { SSE_DONE } from "../utils/sseConstants.js";
+import { abortableSleep, createAbortError, isClientAbortError } from "../utils/abortUtils.js";
 
 /**
  * CommandCodeExecutor — talks to https://api.commandcode.ai/alpha/generate
@@ -42,15 +43,18 @@ export class CommandCodeExecutor extends BaseExecutor {
   async execute(opts) {
     const maxRetries = 2;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (opts.signal?.aborted) {
+        throw createAbortError(opts.signal.reason);
+      }
       const result = await super.execute(opts);
       if (!result?.response?.ok || !result.response.body) return result;
 
-      const wrappedResponse = await inspectAndWrapCommandCodeResponse(result.response, opts.model);
+      const wrappedResponse = await inspectAndWrapCommandCodeResponse(result.response, opts.model, opts.signal);
       if (!wrappedResponse.ok && attempt < maxRetries) {
         const isRetryableStatus = wrappedResponse.status === 502 || wrappedResponse.status === 503 || wrappedResponse.status === 504;
         if (isRetryableStatus) {
           opts.log?.debug?.("RETRY", `CommandCode upstream returned status ${wrappedResponse.status}, retrying ${attempt + 1}/${maxRetries}...`);
-          await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
+          await abortableSleep(1000 * (attempt + 1), opts.signal);
           continue;
         }
       }
@@ -137,7 +141,7 @@ export function parseCommandCodeError(event) {
   return { statusCode, message, type };
 }
 
-export async function inspectAndWrapCommandCodeResponse(originalResponse, model) {
+export async function inspectAndWrapCommandCodeResponse(originalResponse, model, signal = null) {
   const reader = originalResponse.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -206,8 +210,9 @@ export async function inspectAndWrapCommandCodeResponse(originalResponse, model)
 
       if (stopLoop) break;
     }
-  } catch {
+  } catch (err) {
     try { reader.releaseLock(); } catch { /* ignore */ }
+    if (signal?.aborted || isClientAbortError(err, signal)) throw err;
     return originalResponse;
   }
 

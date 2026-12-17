@@ -3,11 +3,12 @@ import { FORMATS } from "../translator/formats.js";
 import { PROVIDERS } from "../config/providers.js";
 import { liftReasoningAliases } from "../translator/concerns/reasoning.js";
 import { trackPendingRequest, appendRequestLog } from "@/lib/usageDb.js";
-import { extractUsage, mergeUsage, hasValidUsage, estimateUsage, logUsage, addBufferToUsage, filterUsageForFormat, COLORS } from "./usageTracking.js";
+import { extractUsage, mergeUsage, hasValidUsage, estimateUsage, estimateInputTokens, estimateOutputTokens, logUsage, addBufferToUsage, filterUsageForFormat, COLORS } from "./usageTracking.js";
 import { parseSSELine, hasValuableContent, fixInvalidId, formatSSE, ensureStreamToolCallIds } from "./streamHelpers.js";
 import { restoreToolNames } from "./opencodeFingerprint.js";
 import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure } from "./responsesStreamHelpers.js";
 import { dbg, isDebugEnabled } from "./debugLog.js";
+import { isInRestrictedLogContext, formatSafeErrorForLog, bindRestrictedLogContext } from "./restrictedLogContext.js";
 
 import { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
 
@@ -58,7 +59,8 @@ export function createSSEStream(options = {}) {
     body = null,
     onStreamComplete = null,
     apiKey = null,
-    credentials = null
+    credentials = null,
+    isEnforceRestricted = false,
   } = options;
 
   let buffer = "";
@@ -105,32 +107,60 @@ export function createSSEStream(options = {}) {
   // clients, the thinking accumulation below and usage accounting see the text.
   const liftAliases = mode === STREAM_MODE.PASSTHROUGH && !!PROVIDERS[provider]?.quirks?.reasoningAliasFields;
 
-  // Usage/logging tail, callable from transform() as well as flush(): a client that
-  // closes right after the terminal event cancels the reader, and flush() never runs.
-  const finalizeStream = () => {
-    if (completionFlushTimer) { clearTimeout(completionFlushTimer); completionFlushTimer = null; }
+  // Usage/logging tail, callable from transform(), flush(), or disconnect cancel():
+  // idempotent (runs at most once) with cleanup in try/finally.
+  const finalizeStream = (reason = "success") => {
     if (finalized) return;
     finalized = true;
+    try {
+      const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
+      const isClientCancel = reason === "client_cancel";
+      const status = isClientCancel ? "client_cancel" : "success";
+      let finalUsage = isPassthrough ? usage : state?.usage;
 
-    const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
-    let finalUsage = isPassthrough ? usage : state?.usage;
+      if (isEnforceRestricted) {
+        // Never use estimateUsage() (which adds +2000 BUFFER_TOKENS) on restricted ingress.
+        // Independently estimate missing input/output tokens directly (including accepted
+        // 0-content HTTP 200 streams like content_filter so prompt tokens are always billed).
+        if (isClientCancel || !hasValidUsage(finalUsage)) {
+          const existingIn = finalUsage?.prompt_tokens ?? finalUsage?.input_tokens ?? 0;
+          const existingOut = finalUsage?.completion_tokens ?? finalUsage?.output_tokens ?? 0;
+          const estIn = existingIn > 0 ? existingIn : Math.max(1, estimateInputTokens(body));
+          const estOut = existingOut > 0 ? existingOut : estimateOutputTokens(totalContentLength);
+          finalUsage = {
+            ...(finalUsage && typeof finalUsage === "object" ? finalUsage : {}),
+            prompt_tokens: estIn,
+            completion_tokens: estOut,
+            total_tokens: estIn + estOut,
+            estimated: !(existingIn > 0 && existingOut > 0),
+          };
+          if (isPassthrough) usage = finalUsage;
+          else if (state) state.usage = finalUsage;
+        }
+      } else if (!hasValidUsage(finalUsage) && totalContentLength > 0) {
+        finalUsage = estimateUsage(body, totalContentLength, isPassthrough ? FORMATS.OPENAI : sourceFormat);
+        if (isPassthrough) usage = finalUsage; else state.usage = finalUsage;
+      }
 
-    if (!hasValidUsage(finalUsage) && totalContentLength > 0) {
-      finalUsage = estimateUsage(body, totalContentLength, isPassthrough ? FORMATS.OPENAI : sourceFormat);
-      if (isPassthrough) usage = finalUsage; else state.usage = finalUsage;
-    }
+      if (hasValidUsage(finalUsage) || (isEnforceRestricted && isClientCancel && finalUsage)) {
+        logUsage(isPassthrough ? provider : (state?.provider || targetFormat), finalUsage, model, connectionId, apiKey);
+      } else {
+        appendRequestLog({ model, provider, connectionId, tokens: null, status: isClientCancel ? "499 CANCELLED" : "200 OK" }).catch(() => { });
+      }
 
-    if (hasValidUsage(finalUsage)) {
-      logUsage(isPassthrough ? provider : (state?.provider || targetFormat), finalUsage, model, connectionId, apiKey);
-    } else {
-      appendRequestLog({ model, provider, connectionId, tokens: null, status: "200 OK" }).catch(() => { });
-    }
-
-    if (onStreamComplete) {
-      onStreamComplete({
-        content: accumulatedContent,
-        thinking: accumulatedThinking
-      }, finalUsage, ttftAt);
+      if (onStreamComplete) {
+        onStreamComplete(
+          { content: accumulatedContent, thinking: accumulatedThinking },
+          finalUsage,
+          ttftAt,
+          { status, reason }
+        );
+      }
+    } finally {
+      if (completionFlushTimer) {
+        clearTimeout(completionFlushTimer);
+        completionFlushTimer = null;
+      }
     }
   };
 
@@ -148,8 +178,9 @@ export function createSSEStream(options = {}) {
     finalizeStream();
   };
 
-  return new TransformStream({
-    transform(chunk, controller) {
+  const forceRestrictedCtx = isEnforceRestricted || isInRestrictedLogContext();
+  const ts = new TransformStream({
+    transform: bindRestrictedLogContext(function transform(chunk, controller) {
       if (!ttftAt) ttftAt = Date.now();
       const text = decoder.decode(chunk, { stream: true });
       buffer += text;
@@ -279,13 +310,13 @@ export function createSSEStream(options = {}) {
               responsesTerminal = isOpenAIResponsesTerminalEvent(currentOpenAIResponsesEvent, parsed);
 
               const isFinishChunk = parsed.choices?.[0]?.finish_reason;
-              if (isFinishChunk && !hasValidUsage(parsed.usage)) {
+              if (!isEnforceRestricted && isFinishChunk && !hasValidUsage(parsed.usage)) {
                 const estimated = estimateUsage(body, totalContentLength, FORMATS.OPENAI);
                 parsed.usage = filterUsageForFormat(estimated, FORMATS.OPENAI);
                 output = `data: ${JSON.stringify(parsed)}\n`;
                 usage = estimated;
                 injectedUsage = true;
-              } else if (isFinishChunk && usage) {
+              } else if (!isEnforceRestricted && isFinishChunk && usage) {
                 const buffered = addBufferToUsage(usage);
                 parsed.usage = filterUsageForFormat(buffered, FORMATS.OPENAI);
                 output = `data: ${JSON.stringify(parsed)}\n`;
@@ -364,6 +395,8 @@ export function createSSEStream(options = {}) {
           continue;
         }
 
+        const prevContentLen = totalContentLength;
+
         // Claude format - content
         if (parsed.delta?.text) {
           totalContentLength += parsed.delta.text.length;
@@ -386,6 +419,17 @@ export function createSSEStream(options = {}) {
           accumulatedThinking += parsed.choices[0].delta.reasoning_content;
         }
         
+        // OpenAI Responses / Codex format (text & reasoning summary deltas)
+        if (typeof parsed.delta === "string" && parsed.delta.length > 0) {
+          if (parsed.type === "response.output_text.delta") {
+            totalContentLength += parsed.delta.length;
+            accumulatedContent += parsed.delta;
+          } else if (parsed.type === "response.reasoning_summary_text.delta" || parsed.type === "response.reasoning_text.delta") {
+            totalContentLength += parsed.delta.length;
+            accumulatedThinking += parsed.delta;
+          }
+        }
+
         // Gemini format
         if (parsed.candidates?.[0]?.content?.parts) {
           for (const part of parsed.candidates[0].content.parts) {
@@ -431,6 +475,7 @@ export function createSSEStream(options = {}) {
         }
 
         if (translated?.length > 0) {
+          const trackFromTranslated = totalContentLength === prevContentLen;
           for (const item of translated) {
             if (item === null || item === undefined) continue;
             // Filter empty chunks
@@ -438,16 +483,34 @@ export function createSSEStream(options = {}) {
               continue; // Skip this empty chunk
             }
 
-            // Inject estimated usage if finish chunk has no valid usage
+            // Fallback content accumulation for translators whose raw wire schema differs
+            // from Claude/OpenAI/Gemini/Responses (e.g. Ollama, Kiro, CommandCode, future formats).
+            if (trackFromTranslated) {
+              const tContent = item.choices?.[0]?.delta?.content ?? item.delta?.text;
+              if (typeof tContent === "string" && tContent.length > 0) {
+                totalContentLength += tContent.length;
+                accumulatedContent += tContent;
+              }
+              const tThink = item.choices?.[0]?.delta?.reasoning_content ?? item.delta?.thinking;
+              if (typeof tThink === "string" && tThink.length > 0) {
+                totalContentLength += tThink.length;
+                accumulatedThinking += tThink;
+              }
+            }
+
+            // Inject estimated usage if finish chunk has no valid usage (skipped in enforce mode
+            // so +2000 BUFFER_TOKENS never pollutes state.usage; finalizeStream handles unbuffered fallback)
             const isFinishChunk = item.type === "message_delta" || item.choices?.[0]?.finish_reason;
-            if (state.finishReason && isFinishChunk && !hasValidUsage(item.usage) && totalContentLength > 0) {
-              const estimated = estimateUsage(body, totalContentLength, sourceFormat);
-              item.usage = filterUsageForFormat(estimated, sourceFormat); // Filter + already has buffer
-              state.usage = estimated;
-            } else if (state.finishReason && isFinishChunk && state.usage) {
-              // Add buffer and filter usage for client (but keep original in state.usage for logging)
-              const buffered = addBufferToUsage(state.usage);
-              item.usage = filterUsageForFormat(buffered, sourceFormat);
+            if (!isEnforceRestricted) {
+              if (state.finishReason && isFinishChunk && !hasValidUsage(item.usage) && totalContentLength > 0) {
+                const estimated = estimateUsage(body, totalContentLength, sourceFormat);
+                item.usage = filterUsageForFormat(estimated, sourceFormat); // Filter + already has buffer
+                state.usage = estimated;
+              } else if (state.finishReason && isFinishChunk && state.usage) {
+                // Add buffer and filter usage for client (but keep original in state.usage for logging)
+                const buffered = addBufferToUsage(state.usage);
+                item.usage = filterUsageForFormat(buffered, sourceFormat);
+              }
             }
 
             const output = formatSSE(item, sourceFormat);
@@ -462,16 +525,16 @@ export function createSSEStream(options = {}) {
         // the connection open. Bound the wait so the client still gets a terminal event.
         if (targetFormat === FORMATS.OPENAI && sourceFormat === FORMATS.OPENAI_RESPONSES &&
             state?.completionPending && !state?.completedSent && !completionFlushTimer) {
-          completionFlushTimer = setTimeout(() => {
+          completionFlushTimer = setTimeout(bindRestrictedLogContext(() => {
             completionFlushTimer = null;
             if (state?.completedSent) return;
             try { flushPendingCompletion(controller); } catch { /* controller already closed */ }
-          }, PENDING_COMPLETION_FLUSH_MS);
+          }, forceRestrictedCtx), PENDING_COMPLETION_FLUSH_MS);
         }
       }
-    },
+    }, forceRestrictedCtx),
 
-    flush(controller) {
+    flush: bindRestrictedLogContext(function flush(controller) {
       const evtSummary = Object.entries(eventTypeCounts).map(([k, v]) => `${k}=${v}`).join(",") || "none";
       dbg("SSE", `flush | provider=${provider} | model=${model} | recvLines=${sseLineCount} | emitted=${sseEmittedCount} | events=[${evtSummary}]`);
       trackPendingRequest(model, provider, connectionId, false);
@@ -486,6 +549,28 @@ export function createSSEStream(options = {}) {
           const tail = buffer.trim();
           const tailIsDone = tail.startsWith("data:") && tail.slice(5).trim() === "[DONE]";
           if (!tailIsDone && buffer) {
+            // Parse unterminated trailing data: JSON chunk so real usage / content length aren't dropped
+            if (tail.startsWith("data:")) {
+              try {
+                const parsedTail = JSON.parse(tail.slice(5).trim());
+                const tailContent = parsedTail.choices?.[0]?.delta?.content ?? parsedTail.delta?.text ?? (parsedTail.type === "response.output_text.delta" ? parsedTail.delta : null);
+                const tailReasoning = parsedTail.choices?.[0]?.delta?.reasoning_content ?? parsedTail.delta?.thinking ?? ((parsedTail.type === "response.reasoning_summary_text.delta" || parsedTail.type === "response.reasoning_text.delta") ? parsedTail.delta : null);
+                if (typeof tailContent === "string" && tailContent.length > 0) {
+                  totalContentLength += tailContent.length;
+                  accumulatedContent += tailContent;
+                }
+                if (typeof tailReasoning === "string" && tailReasoning.length > 0) {
+                  totalContentLength += tailReasoning.length;
+                  accumulatedThinking += tailReasoning;
+                }
+                const extractedTail = extractUsage(parsedTail);
+                if (extractedTail) {
+                  usage = mergeUsage(usage, extractedTail);
+                }
+              } catch {
+                // Ignore non-JSON trailing fragment
+              }
+            }
             let output = buffer;
             if (buffer.startsWith("data:") && !buffer.startsWith("data: ")) {
               output = "data: " + buffer.slice(5);
@@ -538,6 +623,16 @@ export function createSSEStream(options = {}) {
             if (translated?.length > 0) {
               for (const item of translated) {
                 if (item === null || item === undefined) continue;
+                const tContent = item.choices?.[0]?.delta?.content ?? item.delta?.text;
+                if (typeof tContent === "string" && tContent.length > 0) {
+                  totalContentLength += tContent.length;
+                  accumulatedContent += tContent;
+                }
+                const tThink = item.choices?.[0]?.delta?.reasoning_content ?? item.delta?.thinking;
+                if (typeof tThink === "string" && tThink.length > 0) {
+                  totalContentLength += tThink.length;
+                  accumulatedThinking += tThink;
+                }
                 const output = formatSSE(item, sourceFormat);
                 reqLogger?.appendConvertedChunk?.(output);
                 controller.enqueue(sharedEncoder.encode(output));
@@ -583,14 +678,23 @@ export function createSSEStream(options = {}) {
 
         finalizeStream();
       } catch (error) {
-        console.log("Error in flush:", error);
+        if (isInRestrictedLogContext()) {
+          console.log("Error in flush:", formatSafeErrorForLog(error, null, true));
+        } else {
+          console.log("Error in flush:", error);
+        }
         finalizeStream();
       }
-    }
+    }, forceRestrictedCtx)
   });
+  ts.finalizeOnDisconnect = bindRestrictedLogContext(
+    (reason = "client_cancel") => finalizeStream(reason),
+    forceRestrictedCtx
+  );
+  return ts;
 }
 
-export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null) {
+export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null, isEnforceRestricted = false) {
   return createSSEStream({
     mode: STREAM_MODE.TRANSLATE,
     targetFormat,
@@ -604,11 +708,12 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
     body,
     onStreamComplete,
     apiKey,
-    credentials
+    credentials,
+    isEnforceRestricted,
   });
 }
 
-export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null) {
+export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, isEnforceRestricted = false) {
   return createSSEStream({
     mode: STREAM_MODE.PASSTHROUGH,
     provider,
@@ -618,6 +723,7 @@ export function createPassthroughStreamWithLogger(provider = null, reqLogger = n
     connectionId,
     body,
     onStreamComplete,
-    apiKey
+    apiKey,
+    isEnforceRestricted,
   });
 }

@@ -10,6 +10,8 @@ import {
 } from "../config/runtimeConfig.js";
 import { dbg } from "./debugLog.js";
 import { ensureClaudeCliVersion, applyClaudeCliVersion } from "./claudeCliVersion.js";
+import { createAbortError, isClientAbortError } from "./abortUtils.js";
+import { isInRestrictedLogContext, formatSafeErrorForLog } from "./restrictedLogContext.js";
 
 const CLAUDE_UA_PROBE = /claude-cli\/\d/;
 function hasClaudeCliHeader(headers) {
@@ -398,7 +400,7 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
         throw err;
       }
       // ponytail: in-memory insecure agent fallback for self-signed MITM corporate/antivirus certs
-      console.warn(`[ProxyFetch] TLS cert verification failed (${err.cause?.code || err.code}), retrying with insecure TLS: ${url}`);
+      console.warn(`[ProxyFetch] TLS cert verification failed (${err.cause?.code || err.code}), retrying with insecure TLS: ${String(url).split("?")[0]}`);
       const insecureDispatcher = await getDispatcher(proxyUrl, true, forceFreshSocket);
       return await rawFetch(url, { ...options, dispatcher: insecureDispatcher });
     }
@@ -414,7 +416,7 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
       && isFreshSocketReplayEnabled()
       && isStaleSocketError(err)
     ) {
-      dbg("FETCH", `stale keep-alive socket (${err.cause?.code || err.code || err.message}), retrying on fresh socket: ${url}`);
+      dbg("FETCH", `stale keep-alive socket (${err.cause?.code || err.code || err.message}), retrying on fresh socket: ${String(url).split("?")[0]}`);
       return await fetchWithTlsFallback(url, options, proxyUrl, true);
     }
     throw err;
@@ -425,6 +427,11 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
  * Create HTTPS request with manual socket connection (bypass DNS)
  */
 async function createBypassRequest(parsedUrl, realIP, options) {
+  const signal = options?.signal || null;
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
+
   const httpsModule = await import("https");
   const netModule = await import("net");
   // CJS modules expose exports via .default in ESM dynamic import context
@@ -432,9 +439,48 @@ async function createBypassRequest(parsedUrl, realIP, options) {
   const net = netModule.default ?? netModule;
 
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError(signal.reason));
+      return;
+    }
+
     const socket = new net.Socket();
+    let req = null;
+    let settled = false;
+    let onPreResAbort = null;
+
+    const cleanupPreResAbort = () => {
+      if (signal && onPreResAbort) {
+        signal.removeEventListener("abort", onPreResAbort);
+        onPreResAbort = null;
+      }
+    };
+
+    const failOnce = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupPreResAbort();
+      reject(err);
+    };
+
+    if (signal) {
+      onPreResAbort = () => {
+        const err = createAbortError(signal.reason);
+        try { req?.destroy(err); } catch {}
+        try { socket.destroy(err); } catch {}
+        failOnce(err);
+      };
+      signal.addEventListener("abort", onPreResAbort, { once: true });
+    }
 
     socket.connect(HTTPS_PORT, realIP, () => {
+      if (settled || signal?.aborted) {
+        const err = createAbortError(signal?.reason);
+        try { socket.destroy(err); } catch {}
+        failOnce(err);
+        return;
+      }
+
       const reqOptions = {
         socket,
         // SNI + cert hostname are validated against the hostname the caller
@@ -452,7 +498,30 @@ async function createBypassRequest(parsedUrl, realIP, options) {
         },
       };
 
-      const req = https.request(reqOptions, (res) => {
+      req = https.request(reqOptions, (res) => {
+        if (settled || signal?.aborted) {
+          const err = createAbortError(signal?.reason);
+          try { res.destroy(err); } catch {}
+          try { socket.destroy(err); } catch {}
+          failOnce(err);
+          return;
+        }
+        settled = true;
+        cleanupPreResAbort();
+
+        if (signal) {
+          const onStreamAbort = () => {
+            const err = createAbortError(signal.reason);
+            try { res.destroy(err); } catch {}
+            try { socket.destroy(err); } catch {}
+          };
+          const cleanupStreamAbort = () => signal.removeEventListener("abort", onStreamAbort);
+          signal.addEventListener("abort", onStreamAbort, { once: true });
+          res.once("end", cleanupStreamAbort);
+          res.once("close", cleanupStreamAbort);
+          res.once("error", cleanupStreamAbort);
+        }
+
         const response = {
           ok: res.statusCode >= HTTP_SUCCESS_MIN && res.statusCode < HTTP_SUCCESS_MAX,
           status: res.statusCode,
@@ -469,14 +538,14 @@ async function createBypassRequest(parsedUrl, realIP, options) {
         resolve(response);
       });
 
-      req.on("error", reject);
+      req.on("error", failOnce);
       if (options.body) {
         req.write(typeof options.body === "string" ? options.body : JSON.stringify(options.body));
       }
       req.end();
     });
 
-    socket.on("error", reject);
+    socket.on("error", failOnce);
   });
 }
 
@@ -523,6 +592,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       dbg("PROXY", `PROXY ROUTING VERIFIED | ${safeTargetHost(targetUrl)} | transport=adapter | proxy=${via || safeProxyHost(proxyUrl)} | status=${res?.status}`);
       return res;
     } catch (err) {
+      if (options?.signal?.aborted || isClientAbortError(err, options?.signal)) throw err;
       if (proxyOptions?.strictProxy === true) {
         throw new Error(`[ProxyFetch] Proxy required but failed (strictProxy=true): ${err.message}`);
       }
@@ -537,19 +607,27 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       try {
         return await fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket);
       } catch (proxyError) {
+        if (options?.signal?.aborted || isClientAbortError(proxyError, options?.signal)) throw proxyError;
         if (proxyOptions?.strictProxy === true) {
           throw new Error(`[ProxyFetch] Proxy required but failed (strictProxy=true): ${proxyError.message}`);
         }
-        console.warn(`[ProxyFetch] Proxy failed, falling back to direct bypass: ${proxyError.message}`);
+        const safeErr = isInRestrictedLogContext() ? formatSafeErrorForLog(proxyError, null, true) : proxyError.message;
+        console.warn(`[ProxyFetch] Proxy failed, falling back to direct bypass: ${safeErr}`);
       }
+    }
+    if (options?.signal?.aborted) {
+      throw createAbortError(options.signal.reason);
     }
     // No proxy — manually resolve real IP to bypass DNS spoof
     try {
       const parsedUrl = new URL(targetUrl);
       const realIP = await resolveRealIP(parsedUrl.hostname);
+      if (options?.signal?.aborted) throw createAbortError(options.signal.reason);
       if (realIP) return await createBypassRequest(parsedUrl, realIP, options);
     } catch (error) {
-      console.warn(`[ProxyFetch] MITM bypass failed: ${error.message}`);
+      if (options?.signal?.aborted || isClientAbortError(error, options?.signal)) throw error;
+      const safeErr = isInRestrictedLogContext() ? formatSafeErrorForLog(error, null, true) : error.message;
+      console.warn(`[ProxyFetch] MITM bypass failed: ${safeErr}`);
     }
   }
 
@@ -557,11 +635,13 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     try {
       return await fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket);
     } catch (proxyError) {
+      if (options?.signal?.aborted || isClientAbortError(proxyError, options?.signal)) throw proxyError;
       // If strictProxy is enabled, fail hard instead of falling back to direct
       if (proxyOptions?.strictProxy === true) {
         throw new Error(`[ProxyFetch] Proxy required but failed (strictProxy=true): ${proxyError.message}`);
       }
-      console.warn(`[ProxyFetch] Proxy failed, falling back to direct: ${proxyError.message}`);
+      const safeErr = isInRestrictedLogContext() ? formatSafeErrorForLog(proxyError, null, true) : proxyError.message;
+      console.warn(`[ProxyFetch] Proxy failed, falling back to direct: ${safeErr}`);
       return fetchWithTlsFallback(url, options, null, forceFreshSocket);
     }
   }

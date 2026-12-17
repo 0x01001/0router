@@ -21,6 +21,7 @@ import { STREAM_FIRST_CHUNK_TIMEOUT_MS } from "../config/runtimeConfig.js";
 import { AWS_EVENTSTREAM } from "../config/awsConstants.js";
 import { crc32, parseEventFrame } from "../utils/awsEventStream.js";
 import { buildKiroIdentityHeaders } from "../shared/kiroIdentity.js";
+import { abortableSleep, createAbortError, isClientAbortError } from "../utils/abortUtils.js";
 
 const KIRO_REPAIR_BUFFER_MAX_BYTES = 8 * 1024 * 1024;
 // Regions per service host; a region outside the set is never spliced into the hostname.
@@ -418,6 +419,7 @@ export class KiroExecutor extends BaseExecutor {
             return fallbackResult;
           }
         } catch (err) {
+          if (args.signal?.aborted || isClientAbortError(err, args.signal)) throw err;
           args.log?.error?.("KIRO", `CreateResponse fallback failed: ${err && err.message || err}`);
         }
       }
@@ -447,6 +449,9 @@ export class KiroExecutor extends BaseExecutor {
 
     let response;
     try {
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
       response = await proxyAwareFetch(url, {
         method: "POST",
         headers,
@@ -458,7 +463,7 @@ export class KiroExecutor extends BaseExecutor {
       // or parallel requests hit /v1/responses, retry once after 1500ms backoff to absorb it.
       if (response.status === 429 && !signal?.aborted) {
         log?.warn?.("KIRO", "CreateResponse received 429, waiting 1500ms before retry...");
-        await new Promise((resolve) => setTimeout(resolve, 1500));
+        await abortableSleep(1500, signal);
         if (!signal?.aborted) {
           response = await proxyAwareFetch(url, {
             method: "POST",
@@ -469,6 +474,9 @@ export class KiroExecutor extends BaseExecutor {
         }
       }
     } catch (err) {
+      if (signal?.aborted || isClientAbortError(err, signal)) {
+        throw err;
+      }
       log?.error?.("KIRO", `CreateResponse network failure: ${err && err.message || err}`);
       return null;
     }

@@ -1,5 +1,7 @@
 import { PROVIDERS } from "../config/providers.js";
 import { OAUTH_ENDPOINTS, REFRESH_LEAD_MS } from "../config/appConstants.js";
+import { isInRestrictedLogContext, formatSafeErrorForLog } from "../utils/restrictedLogContext.js";
+import { abortableSleep, createAbortError, isClientAbortError } from "../utils/abortUtils.js";
 import {
   refreshXaiToken,
   refreshAccessToken,
@@ -271,19 +273,26 @@ export async function getAllAccessTokens(userInfo, log) {
   return results;
 }
 
-export async function refreshWithRetry(refreshFn, maxRetries = 3, log = null) {
+export async function refreshWithRetry(refreshFn, maxRetries = 3, log = null, signal = null) {
   for (let attempt = 0; attempt < maxRetries; attempt++) {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
     if (attempt > 0) {
       const delay = attempt * 1000;
       log?.debug?.("TOKEN_REFRESH", `Retry ${attempt}/${maxRetries} after ${delay}ms`);
-      await new Promise(r => setTimeout(r, delay));
+      await abortableSleep(delay, signal);
     }
 
     try {
       const result = await refreshFn();
       if (result) return result;
     } catch (error) {
-      log?.warn?.("TOKEN_REFRESH", `Attempt ${attempt + 1}/${maxRetries} failed: ${error.message}`);
+      if (signal?.aborted || isClientAbortError(error, signal)) {
+        throw error;
+      }
+      const errDetail = isInRestrictedLogContext() ? formatSafeErrorForLog(error, null, true) : error.message;
+      log?.warn?.("TOKEN_REFRESH", `Attempt ${attempt + 1}/${maxRetries} failed: ${errDetail}`);
     }
   }
 

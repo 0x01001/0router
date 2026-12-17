@@ -38,14 +38,29 @@ describe("standalone build assets", () => {
   });
 
   // Without the wrapper beside server.js nothing can prove a request is local.
-  it("copies the request-sanitizing server wrapper into the standalone output", () => {
+  it("copies the request-sanitizing server wrapper and restricted-ingress core into the standalone output", () => {
     const projectRoot = createBuildFixture(".next");
     writeFileSync(join(projectRoot, "custom-server.js"), "wrapper");
+    writeFileSync(join(projectRoot, "restricted-ingress-core.cjs"), "core");
 
     copyStandaloneAssets({ projectRoot, distDir: ".next" });
 
     expect(readFileSync(join(projectRoot, ".next", "standalone", "custom-server.js"), "utf8"))
       .toBe("wrapper");
+    expect(readFileSync(join(projectRoot, ".next", "standalone", "restricted-ingress-core.cjs"), "utf8"))
+      .toBe("core");
+  });
+
+  it("packages restricted-ingress-core.cjs in Dockerfile and CLI build script", () => {
+    const repoRoot = join(process.cwd(), "..");
+    const dockerfile = readFileSync(join(repoRoot, "Dockerfile"), "utf8");
+    const buildCli = readFileSync(join(repoRoot, "cli", "scripts", "build-cli.js"), "utf8");
+    const cliLauncher = readFileSync(join(repoRoot, "cli", "cli.js"), "utf8");
+
+    expect(dockerfile).toContain("restricted-ingress-core.cjs");
+    expect(buildCli).toContain("restricted-ingress-core.cjs");
+    expect(cliLauncher).toContain("restricted-ingress-core.cjs");
+    expect(cliLauncher).not.toContain('path.join(standaloneDir, "server.js")');
   });
 
   it("does not modify workspace-traced CLI builds", () => {

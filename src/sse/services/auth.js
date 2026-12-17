@@ -9,6 +9,7 @@ import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravit
 import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
 import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
 import * as log from "../utils/logger.js";
+import { isInRestrictedLogContext } from "open-sse/utils/restrictedLogContext.js";
 
 // Quota providers whose reported reset time is trusted instead of the 30-minute cap.
 const UNCAPPED_RESET_PROVIDERS = new Set(["antigravity", "codex", "claude"]);
@@ -178,12 +179,19 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       const earliest = expiries.sort()[0] || null;
       if (earliest) {
         const earliestConn = lockedConns[0];
-        log.warn("AUTH", `${provider} | all ${connections.length} accounts locked for ${model || "all"} (${formatRetryAfter(earliest)}) | lastError=${earliestConn?.lastError?.slice(0, 50)}`);
+        const restrictedLog = isInRestrictedLogContext();
+        const safeLastErr = restrictedLog ? "Provider account locked" : (earliestConn?.lastError || null);
+        log.warn(
+          "AUTH",
+          restrictedLog
+            ? `${provider} | all ${connections.length} accounts locked for ${model || "all"} (${formatRetryAfter(earliest)})`
+            : `${provider} | all ${connections.length} accounts locked for ${model || "all"} (${formatRetryAfter(earliest)}) | lastError=${earliestConn?.lastError?.slice(0, 50)}`
+        );
         return {
           allRateLimited: true,
           retryAfter: earliest,
           retryAfterHuman: formatRetryAfter(earliest),
-          lastError: earliestConn?.lastError || null,
+          lastError: safeLastErr,
           lastErrorCode: earliestConn?.errorCode || null
         };
       }
@@ -331,7 +339,10 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   // next account, but don't lock this one or flag it unavailable.
   if (!(cooldownMs > 0)) return { shouldFallback: true, cooldownMs: 0 };
 
-  const reason = typeof errorText === "string" ? errorText.slice(0, 200) : "Provider error";
+  const restrictedLog = isInRestrictedLogContext();
+  const reason = restrictedLog
+    ? `Provider error [HTTP ${status || "unknown"}]`
+    : (typeof errorText === "string" ? errorText.slice(0, 200) : "Provider error");
   const lockUpdate = buildModelLockUpdate(githubResetAtMs || lockAll ? null : model, cooldownMs);
 
   // keepLaterLocks: the repo compares against the stored expiry inside its transaction, so

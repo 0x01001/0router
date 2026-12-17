@@ -260,6 +260,7 @@ ensure_build_dependencies() {
 
 verify_built_bundle() {
   [[ -f "$SOURCE_APP/custom-server.js" ]] || fail "Missing built custom server: $SOURCE_APP/custom-server.js"
+  [[ -f "$SOURCE_APP/restricted-ingress-core.cjs" ]] || fail "Missing built restricted ingress core: $SOURCE_APP/restricted-ingress-core.cjs"
   [[ -f "$SOURCE_APP/.next-cli-build/server/app/api/v1/chat/completions/route.js" ]] || \
     fail "Missing built chat completion route"
   [[ -d "$SOURCE_APP/.next-cli-build/static" ]] || fail "Missing built Next.js static assets"
@@ -322,7 +323,7 @@ stage_bundle() {
   [[ ! -e "$STAGING_APP" ]] || rm -rf -- "$STAGING_APP"
   log "Staging built bundle at $STAGING_APP"
   cp -a -- "$SOURCE_APP" "$STAGING_APP"
-  [[ -f "$STAGING_APP/custom-server.js" ]] || fail "Staged bundle is incomplete"
+  [[ -f "$STAGING_APP/custom-server.js" && -f "$STAGING_APP/restricted-ingress-core.cjs" ]] || fail "Staged bundle is incomplete"
   preserve_previous_static_assets
 }
 
@@ -480,13 +481,14 @@ log "Database, credentials, and MITM state under $DATA_DIR will be preserved"
 ensure_build_dependencies
 
 if [[ "$RUN_TESTS" == "1" ]]; then
-  log "Running targeted Cursor tests"
+  log "Running targeted Cursor and restricted-ingress tests"
   (
-    cd "$ROOT_DIR"
-    npm exec --yes --package=vitest -- vitest run \
-      tests/unit/cursor-default.test.js \
-      tests/unit/cursor-composer-thinking.test.js \
-      tests/unit/cursor-agent-exec-request.test.js
+    cd "$ROOT_DIR/tests"
+    npx vitest run \
+      unit/cursor-default.test.js \
+      unit/cursor-composer-thinking.test.js \
+      unit/cursor-agent-exec-request.test.js \
+      unit/restricted-ingress/
   )
 else
   log "WARNING: tests skipped because RUN_TESTS=0"
@@ -498,6 +500,10 @@ log "Building production CLI bundle"
   npm --prefix cli run build
 )
 verify_built_bundle
+if [[ "$RUN_TESTS" == "1" ]]; then
+  log "Running post-build restricted-ingress HTTP smoke check against $SOURCE_APP"
+  "$NODE_BIN" "$ROOT_DIR/scripts/verify-restricted-ingress-standalone.mjs" --bundle "$SOURCE_APP"
+fi
 stage_bundle
 
 capture_cli_state

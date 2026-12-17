@@ -37,6 +37,13 @@ export function copyStandaloneAssets({ projectRoot = process.cwd(), distDir = pr
     cpSync(serverWrapperSource, serverWrapperDestination, { force: true });
     console.log(`[standalone-assets] Copied custom-server.js to ${serverWrapperDestination}`);
   }
+
+  const restrictedCoreSource = resolve(projectRoot, "restricted-ingress-core.cjs");
+  const restrictedCoreDestination = resolve(standaloneDir, "restricted-ingress-core.cjs");
+  if (existsSync(restrictedCoreSource)) {
+    cpSync(restrictedCoreSource, restrictedCoreDestination, { force: true });
+    console.log(`[standalone-assets] Copied restricted-ingress-core.cjs to ${restrictedCoreDestination}`);
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(dirname(fileURLToPath(import.meta.url)), "copy-standalone-assets.mjs")) {

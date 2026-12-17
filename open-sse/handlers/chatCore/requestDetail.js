@@ -1,6 +1,8 @@
+import crypto from "node:crypto";
 import { saveRequestUsage, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
 import { COLORS } from "../../utils/stream.js";
-import { canonicalizeUsage } from "../../utils/usageTracking.js";
+import { canonicalizeUsage, estimateInputTokens, estimateOutputTokens } from "../../utils/usageTracking.js";
+import { isInRestrictedLogContext } from "../../utils/restrictedLogContext.js";
 
 const OPTIONAL_PARAMS = [
   "temperature", "top_p", "top_k",
@@ -80,8 +82,8 @@ export function extractUsageFromResponse(responseBody) {
   return null;
 }
 
-export function buildRequestDetail(base, overrides = {}) {
-  return {
+export function buildRequestDetail(base, overrides = {}, options = null) {
+  const merged = {
     provider: base.provider || "unknown",
     model: base.model || "unknown",
     connectionId: base.connectionId || undefined,
@@ -96,6 +98,39 @@ export function buildRequestDetail(base, overrides = {}) {
     status: base.status || "success",
     ...overrides
   };
+
+  // Post-merge metadata-only allowlist when inside restricted-ingress context
+  const restricted =
+    typeof options?.isRestrictedIngress === "boolean"
+      ? options.isRestrictedIngress
+      : isInRestrictedLogContext();
+  if (restricted) {
+    const reqObj = merged.request && typeof merged.request === "object" ? merged.request : {};
+    const respObj = merged.response && typeof merged.response === "object" ? merged.response : {};
+    return {
+      ...(merged.id !== undefined ? { id: merged.id } : {}),
+      provider: merged.provider,
+      model: merged.model,
+      connectionId: merged.connectionId,
+      timestamp: merged.timestamp,
+      latency: merged.latency,
+      tokens: merged.tokens,
+      status: merged.status,
+      ...(merged.endpoint !== undefined ? { endpoint: merged.endpoint } : {}),
+      request: {
+        model: reqObj.model ?? merged.model,
+        stream: Boolean(reqObj.stream),
+      },
+      providerRequest: null,
+      providerResponse: null,
+      response: {
+        type: respObj.type || (merged.status === "error" ? "error" : "json"),
+        redacted: true,
+      },
+    };
+  }
+
+  return merged;
 }
 
 // Build the "done" summary: duration, ttft, in/out tokens with cache breakdown
@@ -116,15 +151,30 @@ export function formatDoneLine({ usage, latency }) {
   return `DONE ${latency?.total ?? 0}ms${ttftStr} · ${inStr} · OUT ${outTok}`;
 }
 
-export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, endpoint, label = "USAGE", silent = false }) {
-  if (!tokens || typeof tokens !== "object") return;
+export function saveUsageStats({
+  provider,
+  model,
+  tokens,
+  connectionId,
+  apiKey,
+  endpoint,
+  label = "USAGE",
+  silent = false,
+  requestId = null,
+  usageCallId = null,
+  status = "success",
+  isEnforceRestricted = false,
+  usageCommitter = null,
+  onPersistError = null,
+}) {
+  if (!tokens || typeof tokens !== "object") return Promise.resolve();
 
   const inTokens = tokens.input_tokens ?? tokens.prompt_tokens ?? 0;
   const outTokens = tokens.output_tokens ?? tokens.completion_tokens ?? 0;
 
-  if (inTokens === 0 && outTokens === 0) return;
+  if (inTokens === 0 && outTokens === 0) return Promise.resolve();
 
-  if (!silent) {
+  if (!silent && !isInRestrictedLogContext()) {
     const time = new Date().toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
     const accountSuffix = connectionId ? ` | account=${connectionId.slice(0, 8)}...` : "";
     console.log(`${COLORS.green}[${time}] 📊 [${label}] ${provider.toUpperCase()} | in=${inTokens} | out=${outTokens}${accountSuffix}${COLORS.reset}`);
@@ -137,13 +187,99 @@ export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, 
     completion_tokens: tokens.completion_tokens ?? tokens.output_tokens ?? 0
   };
 
-  saveRequestUsage({
+  const entry = {
     provider: provider || "unknown",
     model: model || "unknown",
     tokens: normalized,
     timestamp: new Date().toISOString(),
     connectionId: connectionId || undefined,
     apiKey: apiKey || undefined,
-    endpoint: endpoint || null
-  }).catch(() => {});
+    endpoint: endpoint || null,
+    status: status || "success",
+    ...(requestId ? { requestId } : {}),
+    ...(usageCallId ? { usageCallId } : {}),
+  };
+
+  if (usageCommitter) {
+    return usageCommitter.record(entry);
+  }
+
+  if (isEnforceRestricted) {
+    return saveRequestUsage(entry, { throwOnError: true }).catch((err) => {
+      try {
+        onPersistError?.(err, entry);
+      } catch {}
+    });
+  }
+
+  return saveRequestUsage(entry).catch(() => {});
+}
+
+/**
+ * In enforce restricted-ingress mode, if an upstream returns a successful non-streaming
+ * or forced-SSE-to-JSON completion with missing/zero usage, compute unbuffered fallback
+ * input+output tokens (NO +2000 BUFFER_TOKENS) so quota/billing cannot be bypassed.
+ * On localhost (`isEnforceRestricted === false`), returns `usage` untouched.
+ */
+export function ensureEnforceUsageFallback(usage, body, outputText, isEnforceRestricted = false) {
+  if (!isEnforceRestricted) return usage;
+  const inTok = Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0);
+  const outTok = Number(usage?.completion_tokens ?? usage?.output_tokens ?? 0);
+  if (inTok > 0 || outTok > 0) return usage;
+  const textLen = typeof outputText === "string" ? outputText.length : 0;
+  const estIn = Math.max(1, estimateInputTokens(body));
+  const estOut = textLen > 0 ? Math.max(1, estimateOutputTokens(textLen)) : 0;
+  return {
+    prompt_tokens: estIn,
+    completion_tokens: estOut,
+    total_tokens: estIn + estOut,
+    estimated: true,
+  };
+}
+
+/**
+ * Shared Stage 2 (post-fetch, pre-SSE-transform) client_cancel usage recorder.
+ * Estimates input tokens directly via estimateInputTokens(body) (NO +2000 buffer),
+ * commits through usageCommitter.commitOnClientCancel() when present, and tracks
+ * all persistence promises without optional-chaining short-circuit pitfalls.
+ */
+export function recordStage2ClientCancelUsage({
+  provider,
+  model,
+  body,
+  connectionId,
+  apiKey,
+  endpoint,
+  requestId = null,
+  usageCommitter = null,
+  onPersistError = null,
+  trackPersistPromise = null,
+}) {
+  const estIn = Math.max(1, estimateInputTokens(body));
+  const cancelTokens = {
+    prompt_tokens: estIn,
+    completion_tokens: 0,
+    total_tokens: estIn,
+    estimated: true,
+  };
+  const persistP = saveUsageStats({
+    provider,
+    model,
+    tokens: cancelTokens,
+    connectionId,
+    apiKey,
+    endpoint,
+    silent: true,
+    status: "client_cancel",
+    requestId,
+    usageCallId: crypto.randomUUID(),
+    isEnforceRestricted: true,
+    usageCommitter,
+    onPersistError,
+  });
+  trackPersistPromise?.(persistP);
+  if (usageCommitter) {
+    const cancelP = usageCommitter.commitOnClientCancel();
+    trackPersistPromise?.(cancelP);
+  }
 }

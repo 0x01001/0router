@@ -1,4 +1,5 @@
 // Logger utility for cloud
+import { isInRestrictedLogContext, sanitizeLogLineForRestricted } from "open-sse/utils/restrictedLogContext.js";
 
 const LOG_LEVELS = {
   DEBUG: 0,
@@ -32,15 +33,19 @@ export function tagForSession(seed) {
   return REQ_TAGS[Math.abs(h) % REQ_TAGS.length];
 }
 
+function sanitizeIfRestricted(text) {
+  return isInRestrictedLogContext() ? sanitizeLogLineForRestricted(text) : text;
+}
+
 // Print one correlated line: [time] tag symbol message
 export function line(tag, symbol, message) {
   if (LEVEL > LOG_LEVELS.INFO) return;
-  console.log(`[${formatTime()}] ${tag} ${symbol} ${message}`);
+  console.log(`[${formatTime()}] ${tag} ${symbol} ${sanitizeIfRestricted(message)}`);
 }
 
 // Like line() but always printed regardless of LOG_LEVEL (errors must never be hidden)
 export function errorLine(tag, symbol, message) {
-  console.log(`[${formatTime()}] ${tag} ${symbol} ${message}`);
+  console.log(`[${formatTime()}] ${tag} ${symbol} ${sanitizeIfRestricted(message)}`);
 }
 
 // Format thinking intent for the request line ("high(10k)" / "off" / "auto")
@@ -67,6 +72,7 @@ function formatData(data) {
 }
 
 export function debug(tag, message, data) {
+  if (isInRestrictedLogContext()) return;
   if (LEVEL <= LOG_LEVELS.DEBUG) {
     const dataStr = data ? ` ${formatData(data)}` : "";
     console.log(`[${formatTime()}] 🔍 [${tag}] ${message}${dataStr}`);
@@ -76,38 +82,38 @@ export function debug(tag, message, data) {
 export function info(tag, message, data) {
   if (LEVEL <= LOG_LEVELS.INFO) {
     const dataStr = data ? ` ${formatData(data)}` : "";
-    console.log(`[${formatTime()}] ℹ️  [${tag}] ${message}${dataStr}`);
+    console.log(`[${formatTime()}] ℹ️  [${tag}] ${sanitizeIfRestricted(`${message}${dataStr}`)}`);
   }
 }
 
 export function warn(tag, message, data) {
   if (LEVEL <= LOG_LEVELS.WARN) {
     const dataStr = data ? ` ${formatData(data)}` : "";
-    console.warn(`[${formatTime()}] ⚠️  [${tag}] ${message}${dataStr}`);
+    console.warn(`[${formatTime()}] ⚠️  [${tag}] ${sanitizeIfRestricted(`${message}${dataStr}`)}`);
   }
 }
 
 export function error(tag, message, data) {
   if (LEVEL <= LOG_LEVELS.ERROR) {
     const dataStr = data ? ` ${formatData(data)}` : "";
-    console.log(`[${formatTime()}] ❌ [${tag}] ${message}${dataStr}`);
+    console.log(`[${formatTime()}] ❌ [${tag}] ${sanitizeIfRestricted(`${message}${dataStr}`)}`);
   }
 }
 
 export function request(method, path, extra) {
   const dataStr = extra ? ` ${formatData(extra)}` : "";
-  console.log(`\x1b[36m[${formatTime()}] 📥 ${method} ${path}${dataStr}\x1b[0m`);
+  console.log(`\x1b[36m[${formatTime()}] 📥 ${method} ${sanitizeIfRestricted(`${path}${dataStr}`)}\x1b[0m`);
 }
 
 export function response(status, duration, extra) {
   const icon = status < 400 ? "📤" : "💥";
   const dataStr = extra ? ` ${formatData(extra)}` : "";
-  console.log(`[${formatTime()}] ${icon} ${status} (${duration}ms)${dataStr}`);
+  console.log(`[${formatTime()}] ${icon} ${status} (${duration}ms)${sanitizeIfRestricted(dataStr)}`);
 }
 
 export function stream(event, data) {
   const dataStr = data ? ` ${formatData(data)}` : "";
-  console.log(`[${formatTime()}] 🌊 [STREAM] ${event}${dataStr}`);
+  console.log(`[${formatTime()}] 🌊 [STREAM] ${sanitizeIfRestricted(`${event}${dataStr}`)}`);
 }
 
 // Mask sensitive data

@@ -1,5 +1,7 @@
 // Debug logging utility — only active in dev mode (NODE_ENV !== "production")
 // Outputs are tagged with [DBG:tag] for easy grep/filter
+import { isInRestrictedLogContext } from "./restrictedLogContext.js";
+
 const isDev = process.env.NODE_ENV !== "production";
 
 function ts() {
@@ -7,7 +9,7 @@ function ts() {
 }
 
 export function dbg(tag, msg) {
-  if (!isDev) return;
+  if (!isDev || isInRestrictedLogContext()) return;
   console.log(`[${ts()}] 🐛 [DBG:${tag}] ${msg}`);
 }
 

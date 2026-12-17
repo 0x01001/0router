@@ -1,6 +1,8 @@
 // Stream handler with disconnect detection - shared for all providers
 import { STREAM_STALL_TIMEOUT_MS } from "../config/runtimeConfig.js";
 import { dbg, isDebugEnabled } from "./debugLog.js";
+import { isInRestrictedLogContext, formatSafeErrorForLog, bindRestrictedLogContext } from "./restrictedLogContext.js";
+import { isClientAbortError } from "./abortUtils.js";
 
 // Get HH:MM:SS timestamp
 function getTimeString() {
@@ -15,11 +17,29 @@ function getTimeString() {
  * @param {string} options.provider - Provider name
  * @param {string} options.model - Model name
  */
-export function createStreamController({ onDisconnect, onError, log, provider, model, reqTag = "" } = {}) {
+export function createStreamController({ onDisconnect, onError, log, provider, model, reqTag = "", immediateAbort = false, clientSignal = null } = {}) {
   const abortController = new AbortController();
   const startTime = Date.now();
   let disconnected = false;
   let abortTimeout = null;
+
+  const onClientSignalAbort = () => {
+    if (!abortController.signal.aborted) {
+      abortController.abort(clientSignal?.reason);
+    }
+  };
+  const detachClientSignal = () => {
+    if (clientSignal) {
+      try { clientSignal.removeEventListener("abort", onClientSignalAbort); } catch {}
+    }
+  };
+  if (clientSignal) {
+    if (clientSignal.aborted) {
+      abortController.abort(clientSignal.reason);
+    } else {
+      clientSignal.addEventListener("abort", onClientSignalAbort, { once: true });
+    }
+  }
 
   // Only abnormal terminations are logged; normal completion is covered by "📊 done".
   // isError uses errorLine (always shown, ignores LOG_LEVEL) so failures survive quiet levels.
@@ -40,15 +60,20 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
     handleDisconnect: (reason = "client_closed") => {
       if (disconnected) return;
       disconnected = true;
+      detachClientSignal();
 
       // Debug-only: Responses API has no [DONE] sentinel, so codex/droid close the
       // socket on every completed request. "📊 done" is the authoritative outcome line.
       dbg("CTRL", `${provider}/${model} | disconnect=${reason} | dur=${Date.now() - startTime}ms`);
 
-      // Delay abort to allow cleanup
-      abortTimeout = setTimeout(() => {
+      if (immediateAbort) {
         abortController.abort();
-      }, 500);
+      } else {
+        // Delay abort to allow cleanup on normal/localhost traffic
+        abortTimeout = setTimeout(() => {
+          abortController.abort();
+        }, 500);
+      }
 
       onDisconnect?.({ reason, duration: Date.now() - startTime });
     },
@@ -57,6 +82,7 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
     handleComplete: () => {
       if (disconnected) return;
       disconnected = true;
+      detachClientSignal();
 
       if (abortTimeout) {
         clearTimeout(abortTimeout);
@@ -68,22 +94,30 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
     handleError: (error) => {
       if (disconnected) return;
       disconnected = true;
+      detachClientSignal();
 
       if (abortTimeout) {
         clearTimeout(abortTimeout);
         abortTimeout = null;
       }
 
-      if (error.name === "AbortError") {
+      if (isClientAbortError(error, clientSignal)) {
         logStream("⚡", "ABORTED");
         return;
       }
 
-      logStream("✗", `ERROR: ${error.message}${error.stack ? `\n    ${error.stack}` : ""}`, true);
+      const restrictedLog = isInRestrictedLogContext();
+      const safeErr = restrictedLog
+        ? formatSafeErrorForLog(error, null, true)
+        : `${error.message}${error.stack ? `\n    ${error.stack}` : ""}`;
+      logStream("✗", `ERROR: ${safeErr}`, true);
       onError?.(error);
     },
 
-    abort: () => abortController.abort()
+    abort: (reason) => {
+      detachClientSignal();
+      abortController.abort(reason);
+    }
   };
 }
 
@@ -99,7 +133,7 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
  * @param {function} [onAbortTerminal] - Receives a human-readable abort
  * message and returns terminal SSE bytes to emit downstream.
  */
-export function createDisconnectAwareStream(transformStream, streamController, onAbortTerminal = null) {
+export function createDisconnectAwareStream(transformStream, streamController, onAbortTerminal = null, { onCancel = null } = {}) {
   const reader = transformStream.readable.getReader();
   const writer = transformStream.writable.getWriter();
   let terminalEmitted = false;
@@ -114,8 +148,7 @@ export function createDisconnectAwareStream(transformStream, streamController, o
     } catch { /* best-effort terminal */ }
   };
 
-  return new ReadableStream({
-    async pull(controller) {
+  const boundPull = bindRestrictedLogContext(async (controller) => {
       if (!streamController.isConnected()) {
         emitTerminal(controller);
         controller.close();
@@ -166,13 +199,20 @@ export function createDisconnectAwareStream(transformStream, streamController, o
           }
         } catch (e) { /* already closed or cancelled */ }
       }
-    },
+  });
 
-    cancel(reason) {
+  const boundCancel = bindRestrictedLogContext((reason) => {
+      try {
+        onCancel?.(reason || "cancelled");
+      } catch {}
       streamController.handleDisconnect(reason || "cancelled");
-      reader.cancel();
-      writer.abort();
-    }
+      reader.cancel().catch(() => {});
+      writer.abort().catch(() => {});
+  });
+
+  return new ReadableStream({
+    pull: boundPull,
+    cancel: boundCancel,
   });
 }
 
@@ -192,7 +232,7 @@ export function createDisconnectAwareStream(transformStream, streamController, o
  * @param {TransformStream} transformStream - Transform stream for SSE
  * @param {object} streamController - Stream controller from createStreamController
  */
-export function pipeWithDisconnect(providerResponse, transformStream, streamController, onAbortTerminal = null, stallTimeoutMs = STREAM_STALL_TIMEOUT_MS) {
+export function pipeWithDisconnect(providerResponse, transformStream, streamController, onAbortTerminal = null, stallTimeoutMs = STREAM_STALL_TIMEOUT_MS, { onCancel = null } = {}) {
   let stallTimer = null;
   let chunkCount = 0;
   let totalBytes = 0;
@@ -203,15 +243,16 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
   const clearStall = () => {
     if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
   };
+  const onStallTimeout = bindRestrictedLogContext(() => {
+    stallTimer = null;
+    abortMessage = "stream stall timeout";
+    dbg(tag, `STALL TIMEOUT ${stallTimeoutMs}ms | chunks=${chunkCount} | bytes=${totalBytes} | sinceLast=${Date.now() - lastChunkAt}ms`);
+    streamController.handleError?.(new Error("stream stall timeout"));
+    streamController.abort?.();
+  });
   const armStall = () => {
     clearStall();
-    stallTimer = setTimeout(() => {
-      stallTimer = null;
-      abortMessage = "stream stall timeout";
-      dbg(tag, `STALL TIMEOUT ${stallTimeoutMs}ms | chunks=${chunkCount} | bytes=${totalBytes} | sinceLast=${Date.now() - lastChunkAt}ms`);
-      streamController.handleError?.(new Error("stream stall timeout"));
-      streamController.abort?.();
-    }, stallTimeoutMs);
+    stallTimer = setTimeout(onStallTimeout, stallTimeoutMs);
   };
 
   // Wrap controller so every termination path clears the stall timer.
@@ -222,7 +263,7 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
     startTime: streamController.startTime,
     isConnected: () => streamController.isConnected(),
     handleComplete: () => { dbg(tag, `complete | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); streamController.handleComplete(); },
-    handleError: (e) => { dbg(tag, `error: ${e?.message} | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); streamController.handleError(e); },
+    handleError: (e) => { dbg(tag, `error: ${isInRestrictedLogContext() ? formatSafeErrorForLog(e, null, true) : e?.message} | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); streamController.handleError(e); },
     handleDisconnect: (r) => { dbg(tag, `disconnect: ${r} | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); streamController.handleDisconnect(r); },
     abort: () => { clearStall(); streamController.abort(); }
   };
@@ -231,7 +272,7 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
   dbg(tag, `pipe start | stallTimeout=${stallTimeoutMs}ms`);
 
   const upstreamTap = new TransformStream({
-    transform(chunk, controller) {
+    transform: bindRestrictedLogContext((chunk, controller) => {
       chunkCount++;
       const sz = chunk?.byteLength || chunk?.length || 0;
       totalBytes += sz;
@@ -243,8 +284,11 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
       }
       armStall();
       controller.enqueue(chunk);
-    },
-    flush() { dbg(tag, `upstream EOF | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); }
+    }),
+    flush: bindRestrictedLogContext(() => {
+      dbg(tag, `upstream EOF | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`);
+      clearStall();
+    }),
   });
 
   const transformedBody = providerResponse.body
@@ -254,7 +298,8 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
   return createDisconnectAwareStream(
     { readable: transformedBody, writable: { getWriter: () => ({ abort: () => Promise.resolve() }) } },
     wrappedController,
-    onAbortTerminal ? () => onAbortTerminal(abortMessage) : null
+    onAbortTerminal ? () => onAbortTerminal(abortMessage) : null,
+    { onCancel }
   );
 }
 

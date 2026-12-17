@@ -11,6 +11,8 @@ import { getCodexFastModel, getModelUpstreamId, getProviderModels } from "../con
 import { getThinkingLevels } from "../providers/thinkingLevels.js";
 import { DEFAULT_RETRY_CONFIG, HTTP_STATUS, resolveRetryEntry } from "../config/runtimeConfig.js";
 import { dbg } from "../utils/debugLog.js";
+import { isInRestrictedLogContext } from "../utils/restrictedLogContext.js";
+import { abortableSleep, combineSignals, createAbortError } from "../utils/abortUtils.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { stripCodexUnsupportedPatterns } from "../utils/codexToolSchema.js";
 import { ensureCodexCliVersion, getCodexCliVersion } from "../services/codexCliVersion.js";
@@ -333,8 +335,9 @@ export class CodexExecutor extends BaseExecutor {
    * Runs before execute() because Codex backend cannot fetch remote images.
    * Mutates body.input in place.
    */
-  async prefetchImages(body) {
+  async prefetchImages(body, signal = null) {
     if (!Array.isArray(body?.input)) return;
+    const skipRemote = isInRestrictedLogContext();
     for (const item of body.input) {
       if (!Array.isArray(item.content)) continue;
       const pending = item.content.map(async (c) => {
@@ -342,8 +345,12 @@ export class CodexExecutor extends BaseExecutor {
         const url = typeof c.image_url === "string" ? c.image_url : c.image_url?.url;
         const detail = c.image_url?.detail || "auto";
         if (!url) return c;
-        if (url.startsWith("data:")) return { type: "input_image", image_url: url, detail };
-        const fetched = await fetchImageAsBase64(url, { timeoutMs: 15000 });
+        if (url.startsWith("data:") || skipRemote) return { type: "input_image", image_url: url, detail };
+        if (signal?.aborted) throw createAbortError(signal.reason);
+        const timeoutSig = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(15000) : null;
+        const fetchSig = combineSignals(signal, timeoutSig);
+        const fetched = await fetchImageAsBase64(url, { timeoutMs: 15000, signal: fetchSig });
+        if (signal?.aborted) throw createAbortError(signal.reason);
         return { type: "input_image", image_url: fetched?.url || url, detail };
       });
       item.content = await Promise.all(pending);
@@ -357,10 +364,8 @@ export class CodexExecutor extends BaseExecutor {
     dbg("CODEX", `execute start | inputItems=${inputLen} | images=${imgCount} | sessionId=${this._currentSessionId || "pending"}`);
     if (imgCount > 0) {
       const t0 = Date.now();
-      await this.prefetchImages(args.body);
+      await this.prefetchImages(args.body, args.signal || null);
       dbg("CODEX", `prefetchImages done | ${Date.now() - t0}ms`);
-    } else {
-      await this.prefetchImages(args.body);
     }
 
     // Retry loop for SSE-level overloaded errors (200 OK body contains event: error)
@@ -375,8 +380,11 @@ export class CodexExecutor extends BaseExecutor {
     const singleAccount = accountCount != null && Number(accountCount) <= 1;
     let attempt = 0;
     while (true) {
+      if (args.signal?.aborted) {
+        throw createAbortError(args.signal.reason);
+      }
       const result = await super.execute(args);
-      const peek = await this._peekSseTransientError(result.response, args.clientRequestedStreaming === false);
+      const peek = await this._peekSseTransientError(result.response, args.clientRequestedStreaming === false, args.signal);
       if (peek.timeoutError) {
         result.response = errorResponse(HTTP_STATUS.GATEWAY_TIMEOUT, peek.timeoutError.message);
         return result;
@@ -392,32 +400,33 @@ export class CodexExecutor extends BaseExecutor {
         }
         return result;
       }
+      const restrictedLog = isInRestrictedLogContext();
       if (peek.startupOverload && !singleAccount) {
-        args.log?.warn?.("RETRY", `CODEX | SSE startup overload "${peek.message}" → account failover`);
-        result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || CODEX_MODEL_CAPACITY_MESSAGE);
+        args.log?.warn?.("RETRY", restrictedLog ? "CODEX | SSE startup overload → account failover" : `CODEX | SSE startup overload "${peek.message}" → account failover`);
+        result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, restrictedLog ? CODEX_MODEL_CAPACITY_MESSAGE : (peek.message || CODEX_MODEL_CAPACITY_MESSAGE));
         return result;
       }
       if (peek.accountFallback) {
-        args.log?.warn?.("RETRY", `CODEX | SSE account fallback "${peek.message}"`);
-        result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || CODEX_MODEL_CAPACITY_MESSAGE);
+        args.log?.warn?.("RETRY", restrictedLog ? "CODEX | SSE account fallback" : `CODEX | SSE account fallback "${peek.message}"`);
+        result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, restrictedLog ? CODEX_MODEL_CAPACITY_MESSAGE : (peek.message || CODEX_MODEL_CAPACITY_MESSAGE));
         return result;
       }
       if (attempt >= attempts) {
-        args.log?.warn?.("RETRY", `CODEX | SSE overloaded "${peek.matched}" — retries exhausted (${attempt}/${attempts})`);
-        result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || peek.matched);
+        args.log?.warn?.("RETRY", restrictedLog ? `CODEX | SSE overloaded — retries exhausted (${attempt}/${attempts})` : `CODEX | SSE overloaded "${peek.matched}" — retries exhausted (${attempt}/${attempts})`);
+        result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, restrictedLog ? CODEX_MODEL_CAPACITY_MESSAGE : (peek.message || peek.matched));
         return result;
       }
       attempt++;
-      args.log?.debug?.("RETRY", `CODEX | SSE "${peek.matched}" retry ${attempt}/${attempts} after ${delayMs / 1000}s`);
-      dbg("CODEX", `SSE overloaded "${peek.matched}" → retry ${attempt}/${attempts} in ${delayMs}ms`);
-      await new Promise(r => setTimeout(r, delayMs));
+      args.log?.debug?.("RETRY", restrictedLog ? `CODEX | SSE transient retry ${attempt}/${attempts} after ${delayMs / 1000}s` : `CODEX | SSE "${peek.matched}" retry ${attempt}/${attempts} after ${delayMs / 1000}s`);
+      dbg("CODEX", restrictedLog ? `SSE overloaded → retry ${attempt}/${attempts} in ${delayMs}ms` : `SSE overloaded "${peek.matched}" → retry ${attempt}/${attempts} in ${delayMs}ms`);
+      await abortableSleep(delayMs, args.signal);
     }
   }
 
   // Peek first N bytes of SSE body to detect upstream transient errors.
   // Returns the peek result, or { timeoutError } if a buffered JSON request stalls.
   // Caller must use replacementBody when no error matched (original body has been read).
-  async _peekSseTransientError(response, buffersJson = false) {
+  async _peekSseTransientError(response, buffersJson = false, signal = null) {
     if (!response || !response.ok || !response.body) return { matched: null, message: null, accountFallback: false, startupOverload: false, replacementBody: null };
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -486,6 +495,10 @@ export class CodexExecutor extends BaseExecutor {
         if (CODEX_SSE_USER_OUTPUT_PATTERNS.some(p => lowerText.includes(p))) break;
       }
     } catch (e) {
+      if (signal?.aborted) {
+        try { reader.releaseLock(); } catch { /* noop */ }
+        throw e;
+      }
       if (e instanceof ResponsesJsonIdleTimeoutError) {
         reader.releaseLock();
         return { timeoutError: e };

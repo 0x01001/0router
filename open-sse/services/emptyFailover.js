@@ -149,49 +149,70 @@ export function isNoRetryFinish(finishReason) {
 // possibly-valid slow stream). Returns the decision, the buffered head bytes, the live reader,
 // and — if the deadline fired mid-read — the still-pending read() (`pendingRead`) so the caller
 // can resume from it WITHOUT abandoning the chunk it will deliver.
-export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADLINE_MS } = {}) {
+export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADLINE_MS, signal = null } = {}) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   const headChunks = [];
   const state = { sawContent: false, finishReason: null };
   let textBuf = "";
 
+  if (signal?.aborted) {
+    await reader.cancel("client_cancel").catch(() => {});
+    return { outcome: "aborted", timedOut: false, aborted: true, head: headChunks, reader, pendingRead: null, finishReason: null };
+  }
+
   // Clamp: 0 / NaN / negative would otherwise disable the timeout and let a stalled-but-open
   // upstream hang the request forever in the hot path. There is no "disable" via this value.
   const validDeadline = Number.isFinite(deadlineMs) && deadlineMs > 0 ? deadlineMs : EMPTY_PEEK_DEADLINE_MS;
   let timer = null;
+  let onAbort = null;
   const deadline = new Promise((resolve) => { timer = setTimeout(() => resolve("__deadline__"), validDeadline); });
-  const settle = (ret) => { if (timer) { clearTimeout(timer); timer = null; } return ret; };
+  const abortPromise = signal
+    ? new Promise((resolve) => {
+        onAbort = () => resolve("__aborted__");
+        signal.addEventListener("abort", onAbort, { once: true });
+      })
+    : null;
+  const settle = (ret) => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (signal && onAbort) { signal.removeEventListener("abort", onAbort); onAbort = null; }
+    return ret;
+  };
 
   let pendingRead = null;
   while (true) {
     if (!pendingRead) pendingRead = reader.read();
     let res;
     try {
-      res = await Promise.race([pendingRead, deadline]);
+      res = await Promise.race(abortPromise ? [pendingRead, deadline, abortPromise] : [pendingRead, deadline]);
     } catch (err) {
       // Upstream errored mid-peek. Body is locked to this reader; hand it back so the caller
       // can reconstruct (the replay will surface the same error). The failed read is consumed.
       pendingRead = null;
-      return settle({ outcome: state.sawContent ? "content" : "empty", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason, error: err });
+      return settle({ outcome: state.sawContent ? "content" : "empty", timedOut: false, aborted: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason, error: err });
+    }
+    if (res === "__aborted__") {
+      pendingRead = null;
+      await reader.cancel("client_cancel").catch(() => {});
+      return settle({ outcome: "aborted", timedOut: false, aborted: true, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason });
     }
     if (res === "__deadline__") {
       // Fail-open: commit whatever we have. Hand the STILL-PENDING read to the caller so its
       // chunk is replayed, not dropped (fixes the content-dropping deadline race).
-      return settle({ outcome: "content", timedOut: true, head: headChunks, reader, pendingRead, finishReason: state.finishReason });
+      return settle({ outcome: "content", timedOut: true, aborted: false, head: headChunks, reader, pendingRead, finishReason: state.finishReason });
     }
     const { done, value } = res;
     pendingRead = null;
     if (done) {
       if (textBuf) scanSSEBuffer(textBuf + "\n", state); // final line without a trailing newline
-      return settle({ outcome: state.sawContent ? "content" : "empty", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason });
+      return settle({ outcome: state.sawContent ? "content" : "empty", timedOut: false, aborted: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason });
     }
     headChunks.push(value);
     textBuf += decoder.decode(value, { stream: true });
     scanSSEBuffer(textBuf, state);
     textBuf = state.pending; // only the not-yet-complete line carries over
     if (state.sawContent) {
-      return settle({ outcome: "content", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason });
+      return settle({ outcome: "content", timedOut: false, aborted: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason });
     }
   }
 }

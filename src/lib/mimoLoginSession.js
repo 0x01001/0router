@@ -536,7 +536,7 @@ const STRIP_UPSTREAM_HEADERS = new Set([
   "host", "cookie", "connection", "content-length", "transfer-encoding",
   "keep-alive", "upgrade", "expect", "proxy-connection",
   // Credentials for 9router itself — must never reach a third-party upstream.
-  "authorization", "proxy-authorization",
+  "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key",
 ]);
 
 /**
@@ -560,7 +560,8 @@ export async function proxyAccountRequest(sess, req, origin) {
   // from our origin to the account origin — keeping the original path/query
   // (a wrong Referer path trips Xiaomi's login risk control, error 10025).
   for (const [k, v] of req.headers) {
-    if (STRIP_UPSTREAM_HEADERS.has(k.toLowerCase())) continue;
+    const lower = k.toLowerCase();
+    if (STRIP_UPSTREAM_HEADERS.has(lower) || lower.startsWith("x-9r-")) continue;
     headers[k] = v;
   }
   const ourOrigin = origin;

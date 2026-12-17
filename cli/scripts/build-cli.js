@@ -241,14 +241,23 @@ function buildCliPackage() {
   }
   console.log("✅ Copied standalone build\n");
 
-  // Step 3a: Copy custom server (injects real socket IP, strips spoofable XFF).
+  // Step 3a: Copy custom server + shared Layer 1 restricted-ingress core.
   const customServerSrc = path.join(appDir, "custom-server.js");
   if (fs.existsSync(customServerSrc)) {
     fs.copyFileSync(customServerSrc, path.join(cliAppDir, "custom-server.js"));
-    console.log("✅ Copied custom-server.js\n");
+    console.log("✅ Copied custom-server.js");
   } else {
     console.error("❌ custom-server.js not found — without it no request can be proven local,");
     console.error("   so the packaged CLI would demand an API key for its own dashboard and /v1.");
+    process.exit(1);
+  }
+
+  const restrictedCoreSrc = path.join(appDir, "restricted-ingress-core.cjs");
+  if (fs.existsSync(restrictedCoreSrc)) {
+    fs.copyFileSync(restrictedCoreSrc, path.join(cliAppDir, "restricted-ingress-core.cjs"));
+    console.log("✅ Copied restricted-ingress-core.cjs\n");
+  } else {
+    console.error("❌ restricted-ingress-core.cjs not found — custom-server.js requires it at runtime.");
     process.exit(1);
   }
 

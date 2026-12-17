@@ -30,8 +30,8 @@ EOF
 }
 
 assert_built_bundle() {
-  if [[ ! -d "$SOURCE_APP" || ! -f "$SOURCE_APP/custom-server.js" ]]; then
-    fail "No build found at cli/app. Run 'make deploy' (test+build+deploy), or 'make build' then 'make deploy-only'."
+  if [[ ! -d "$SOURCE_APP" || ! -f "$SOURCE_APP/custom-server.js" || ! -f "$SOURCE_APP/restricted-ingress-core.cjs" ]]; then
+    fail "No complete build found at cli/app (missing custom-server.js or restricted-ingress-core.cjs). Run 'make deploy' (test+build+deploy), or 'make build' then 'make deploy-only'."
   fi
   if [[ ! -f "$SOURCE_CLI" ]]; then
     fail "Missing source CLI launcher: $SOURCE_CLI"
