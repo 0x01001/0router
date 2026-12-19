@@ -6,7 +6,15 @@
  * Node process / JS realm. (Note: does not synchronize across separate OS processes.)
  */
 
+import * as log from "@/sse/utils/logger.js";
+
 const INFLIGHT_SYMBOL = Symbol.for("9router.restrictedIngressInflight");
+const HUNG_PERSISTENCE_SYMBOL = Symbol.for("9router.restrictedIngressHungPersistence");
+// Upper bound on holding a slot for usage persistence; a hung DB must not pin a key at 429.
+export const PERSISTENCE_RELEASE_TIMEOUT_MS = 30000;
+// Timed-out persistence writes still pending process-wide. Past this, new slots are refused
+// (fail closed) so a hung DB cannot pile up unbounded promises or let keys outrun unrecorded usage.
+export const MAX_HUNG_PERSISTENCE = 64;
 
 function getInflightMap() {
   if (!globalThis[INFLIGHT_SYMBOL]) {
@@ -15,13 +23,25 @@ function getInflightMap() {
   return globalThis[INFLIGHT_SYMBOL];
 }
 
+function getHungState() {
+  if (!globalThis[HUNG_PERSISTENCE_SYMBOL]) {
+    globalThis[HUNG_PERSISTENCE_SYMBOL] = { count: 0 };
+  }
+  return globalThis[HUNG_PERSISTENCE_SYMBOL];
+}
+
 export function getInflightCount(apiKey) {
   if (!apiKey) return 0;
   return getInflightMap().get(apiKey) || 0;
 }
 
+export function getHungPersistenceCount() {
+  return getHungState().count;
+}
+
 export function resetInflightCounts() {
   getInflightMap().clear();
+  getHungState().count = 0;
 }
 
 /**
@@ -35,7 +55,7 @@ export function acquireInflightSlot(apiKey, maxInflightPerKey) {
 
   const map = getInflightMap();
   const current = map.get(apiKey) || 0;
-  if (current >= maxInflightPerKey) {
+  if (current >= maxInflightPerKey || getHungState().count >= MAX_HUNG_PERSISTENCE) {
     return { acquired: false, releaseOnce: () => {}, current };
   }
 
@@ -57,15 +77,37 @@ export function acquireInflightSlot(apiKey, maxInflightPerKey) {
  * - For SSE streaming responses (`text/event-stream` with body): the stream reaches
  *   EOF / error / cancel AND `waitForPersistence()` settles (never released early at TTFB!).
  * - For non-streaming / error responses: `waitForPersistence()` settles.
- * Always calls `releaseOnce()` in `finally` even if DB persistence throws.
+ * Always calls `releaseOnce()` in `finally` even if DB persistence throws or hangs
+ * (bounded by PERSISTENCE_RELEASE_TIMEOUT_MS; past MAX_HUNG_PERSISTENCE pending hung writes,
+ * acquireInflightSlot refuses new slots until some settle).
  */
 export async function wrapResponseWithInflightRelease(response, { releaseOnce, waitForPersistence }) {
   const waitPersist = async () => {
     if (typeof waitForPersistence === "function") {
+      let timer;
+      let timedOut = false;
+      const persist = Promise.resolve().then(waitForPersistence);
+      // A timed-out write stays counted as hung until it finally settles (either way).
+      const settleHung = () => {
+        if (!timedOut) return;
+        const hung = getHungState();
+        hung.count = Math.max(0, hung.count - 1);
+      };
+      persist.then(settleHung, settleHung);
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          getHungState().count += 1;
+          log.warn("INGRESS", `usage persistence did not settle within ${PERSISTENCE_RELEASE_TIMEOUT_MS}ms; releasing in-flight slot (hung=${getHungState().count})`);
+          resolve();
+        }, PERSISTENCE_RELEASE_TIMEOUT_MS);
+      });
       try {
-        await waitForPersistence();
+        await Promise.race([persist, timeout]);
       } catch {
         // Persistence errors are already reported via onPersistError; never stall slot release.
+      } finally {
+        clearTimeout(timer);
       }
     }
   };

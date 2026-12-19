@@ -90,6 +90,7 @@ export async function withRestrictedIngressRoute({
       code: parsed.reason,
       allowCors: config.allowCors,
       mode: config.mode,
+      closeConnection: parsed.group === 1,
     });
   }
 

@@ -160,7 +160,7 @@ export function stripCorsFromResponse(response) {
 export function restrictedErrorResponse(
   status,
   message,
-  { type = "invalid_request_error", code = null, allowCors = false, mode = "enforce" } = {}
+  { type = "invalid_request_error", code = null, allowCors = false, mode = "enforce", closeConnection = false } = {}
 ) {
   const headers = {
     "Content-Type": "application/json; charset=utf-8",
@@ -168,6 +168,10 @@ export function restrictedErrorResponse(
   };
   if (allowCors || mode !== "enforce") {
     headers["Access-Control-Allow-Origin"] = "*";
+  }
+  // Group 1 (README §2.2): body unread/undecodable, so the keep-alive stream is unsafe to reuse — close like Layer 1.
+  if (closeConnection) {
+    headers["Connection"] = "close";
   }
   return new Response(
     JSON.stringify({

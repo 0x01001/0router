@@ -87,7 +87,9 @@ function isMediaMime(mimeLower) {
  */
 export function containsLargeMediaDataUri(text) {
   if (typeof text !== "string" || text.length < LARGE_DATA_URI_MIN_LEN) return false;
-  const lower = text.toLowerCase();
+  // ASCII-only lowercase keeps lower.length === text.length (full toLowerCase maps İ -> "i̇",
+  // shifting every index used on `text` below); all matched tokens are ASCII anyway.
+  const lower = text.replace(/[A-Z]+/g, (s) => s.toLowerCase());
   const len = text.length;
   let pos = 0;
   let nextComma = -1;
