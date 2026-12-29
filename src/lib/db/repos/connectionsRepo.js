@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
+import { normalizeCodexModelId } from "../../../shared/utils/codexModelId.js";
 
 const OPTIONAL_FIELDS = [
   "displayName", "email", "globalPriority", "defaultModel",
@@ -272,6 +273,23 @@ function keepLaterModelLocks(existing, patch) {
   return out;
 }
 
+// Codex locks are stored under the canonical model id, so a legacy name ("gpt-6-luna-high")
+// from an old request can't create a second lock. Clears (null) keep their key so stale
+// legacy locks can still be removed.
+export function canonicalCodexLocks(provider, patch) {
+  if (provider !== "codex") return patch;
+  let out = patch;
+  for (const [key, value] of Object.entries(patch)) {
+    if (!key.startsWith(MODEL_LOCK_PREFIX) || !value) continue;
+    const canonical = MODEL_LOCK_PREFIX + normalizeCodexModelId(key.slice(MODEL_LOCK_PREFIX.length), provider);
+    if (canonical === key) continue;
+    if (out === patch) out = { ...patch };
+    delete out[key];
+    if (!(out[canonical] && Date.parse(out[canonical]) > Date.parse(value))) out[canonical] = value;
+  }
+  return out;
+}
+
 export async function updateProviderConnection(id, data, { keepLaterLocks = false, ifCurrent } = {}) {
   const db = await getAdapter();
   let result;
@@ -281,7 +299,7 @@ export async function updateProviderConnection(id, data, { keepLaterLocks = fals
     const existing = rowToConn(row);
     // Check before activation can erase locks written since the caller read this row.
     if (ifCurrent && !ifCurrent(existing)) { result = null; return; }
-    let normalized = resetHealthStateOnActivation(existing, data);
+    let normalized = resetHealthStateOnActivation(existing, canonicalCodexLocks(existing.provider, data));
     if (keepLaterLocks) normalized = keepLaterModelLocks(existing, normalized);
     const merged = { ...existing, ...normalized, updatedAt: new Date().toISOString() };
     upsert(db, merged);

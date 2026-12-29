@@ -15,6 +15,7 @@ import { updateProviderCredentials, checkAndRefreshToken } from "../services/tok
 import { handleComboChat, getComboModelsFromData } from "open-sse/services/combo.js";
 import { getKeyAccessContext, enforceKeyAccessProvider } from "../services/keyAccess.js";
 import { assertPublicUrlResolved } from "@/shared/utils/ssrfGuard.js";
+import { recordUserText } from "@/lib/auditPayload.js";
 
 /**
  * Handle web fetch (URL extraction) request for the SSE/Next.js server.
@@ -26,6 +27,7 @@ export async function handleFetch(request) {
   let body;
   try {
     body = await request.json();
+    recordUserText(request, body);
   } catch {
     log.warn("FETCH", "Invalid JSON body");
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");

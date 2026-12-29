@@ -9,6 +9,7 @@ import { buildAbortedResponsesTerminalBytes } from "../../utils/responsesStreamH
 import { buildStreamErrorBytes } from "../../utils/streamHelpers.js";
 import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLine } from "./requestDetail.js";
 import { saveRequestDetail } from "@/lib/usageDb.js";
+import { callResult } from "@/lib/auditPayload.js";
 import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
 import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
 import { isInRestrictedLogContext, formatSafeErrorForLog, bindRestrictedLogContext } from "../../utils/restrictedLogContext.js";
@@ -50,7 +51,7 @@ function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent,
 /**
  * Handle streaming response — pipe provider SSE through transform stream to client.
  */
-export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, pxpipe, reqTag, log, credentials, isRestrictedIngress = false, isEnforceRestricted = false, clientSignal = null }) {
+export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, pxpipe, reqTag, log, credentials, isRestrictedIngress = false, isEnforceRestricted = false, clientSignal = null }) {
   const restrictedLog = isRestrictedIngress || isEnforceRestricted || isInRestrictedLogContext();
   if (onRequestSuccess) {
     Promise.resolve()
@@ -158,12 +159,10 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
     latency: { ttft: 0, total: Date.now() - requestStartTime },
     tokens: { prompt_tokens: 0, completion_tokens: 0 },
     request: extractRequestConfig(body, stream),
-    providerRequest: finalBody || translatedBody || null,
-    providerResponse: "[Streaming - raw response not captured]",
-    response: { content: "[Streaming in progress...]", thinking: null, type: "streaming" },
+    response: { result: "in_progress" },
     pxpipe,
     status: "success"
-  }, { id: streamDetailId }, { isRestrictedIngress: restrictedLog })).catch(err => {
+  }, { id: streamDetailId }, { isRestrictedIngress: restrictedLog }), apiKey).catch(err => {
     console.error("[RequestDetail] Failed to save streaming request:", restrictedLog || isInRestrictedLogContext() ? formatSafeErrorForLog(err, null, true) : err.message);
   });
 
@@ -176,7 +175,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
 /**
  * Build onStreamComplete callback for streaming usage tracking.
  */
-export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, reqTag, log, isRestrictedIngress = false, isEnforceRestricted = false, usageCommitter = null, requestId = null, onPersistError = null, trackPersistPromise = null }) {
+export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestStartTime, body, stream, clientRawRequest, pxpipe, reqTag, log, isRestrictedIngress = false, isEnforceRestricted = false, usageCommitter = null, requestId = null, onPersistError = null, trackPersistPromise = null }) {
   const streamDetailId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
   const usageCallId = isEnforceRestricted ? crypto.randomUUID() : null;
   const restrictedLog = isRestrictedIngress || isEnforceRestricted || isInRestrictedLogContext();
@@ -187,20 +186,16 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
       ttft: ttftAt ? ttftAt - requestStartTime : Date.now() - requestStartTime,
       total: Date.now() - requestStartTime
     };
-    const safeContent = contentObj?.content || "[Empty streaming response]";
-    const safeThinking = contentObj?.thinking || null;
 
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
       latency,
       tokens: usage || { prompt_tokens: 0, completion_tokens: 0 },
       request: extractRequestConfig(body, stream),
-      providerRequest: finalBody || translatedBody || null,
-      providerResponse: safeContent,
-      response: { content: safeContent, thinking: safeThinking, type: "streaming" },
+      response: callResult(status, meta?.reason),
       pxpipe,
       status
-    }, { id: streamDetailId }, { isRestrictedIngress: restrictedLog || isInRestrictedLogContext() })).catch(err => {
+    }, { id: streamDetailId }, { isRestrictedIngress: restrictedLog || isInRestrictedLogContext() }), apiKey).catch(err => {
       console.error("[RequestDetail] Failed to update streaming content:", restrictedLog || isInRestrictedLogContext() ? formatSafeErrorForLog(err, null, true) : err.message);
     });
 

@@ -1,22 +1,9 @@
 import PropTypes from "prop-types";
 import { CapacityBadges } from "@/shared/components";
-import { LEVEL_TO_BUDGET } from "open-sse/translator/concerns/thinking.js";
-
-const FAST_LEVELS = [...Object.keys(LEVEL_TO_BUDGET), "ultra"].join("|");
-const FAST_PAREN_LEVEL = new RegExp(`^(.*)\\((${FAST_LEVELS})\\)$`);
-const FAST_DASH_LEVEL = new RegExp(`-(${FAST_LEVELS})$`);
+import { formatModelId } from "@/shared/utils/codexModelId";
 
 export default function ModelRow({ model, fullModel, alias, copied, onCopy, testStatus, isCustom, isFree, onDeleteAlias, onTest, isTesting, onDisable, caps, thinkingSuffix, fast }) {
-  let displayModel = thinkingSuffix ? `${fullModel}(${thinkingSuffix})` : fullModel;
-  if (fast) {
-    // Replace an existing effort rather than stacking suffixes on custom model ids.
-    let base = fullModel.replace(/-fast$/, "");
-    const paren = base.match(FAST_PAREN_LEVEL);
-    if (paren) base = paren[1];
-    else if (thinkingSuffix) base = base.replace(FAST_DASH_LEVEL, "");
-    const level = thinkingSuffix || paren?.[2];
-    displayModel = `${base}${level ? `-${level}` : ""}-fast`;
-  }
+  const displayModel = formatModelId(fullModel, thinkingSuffix, fast);
   const borderColor = testStatus === "ok"
     ? "border-green-500/40"
     : testStatus === "error"

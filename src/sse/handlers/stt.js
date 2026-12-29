@@ -12,6 +12,7 @@ import { AI_PROVIDERS } from "@/shared/constants/providers";
 import * as log from "../utils/logger.js";
 import { checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
+import { recordUserText } from "@/lib/auditPayload.js";
 
 // Providers requiring credentials for STT
 const CREDENTIALED_PROVIDERS = new Set(
@@ -41,6 +42,7 @@ export async function handleStt(request) {
   let formData;
   try {
     formData = await request.formData();
+    recordUserText(request, { prompt: formData.get("prompt") });
   } catch {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid multipart form data");
   }

@@ -2,14 +2,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { LEGACY_FILES, DB_DIR } from "./paths.js";
 import { TABLES, buildCreateTableSql, SCHEMA_VERSION } from "./schema.js";
-import { MIGRATIONS, latestVersion } from "./migrations/index.js";
+import { MIGRATIONS } from "./migrations/index.js";
+import { FORK_MIGRATIONS } from "./migrations/fork/index.js";
 import { getMetaSync, setMetaSync } from "./helpers/metaStore.js";
 import { makeBackupDir, backupFile, backupDbLite, pruneOldBackups } from "./backup.js";
 import { getAppVersion } from "./version.js";
 import { stringifyJson } from "./helpers/jsonCol.js";
+import { canonicalCodexLocks } from "./repos/connectionsRepo.js";
+import { normalizeCapacityModels } from "./repos/settingsRepo.js";
+import { normalizeCodexModelId } from "../../shared/utils/codexModelId.js";
+import { normalizeComboModels } from "./repos/combosRepo.js";
+import { normalizeModelAliases, normalizeCustomModels } from "./repos/aliasRepo.js";
 
 // Marker file: prevents re-importing legacy JSON when user wipes data.sqlite.
 const MIGRATED_MARKER = path.join(DB_DIR, ".migrated-from-json");
+const FORK_VERSION_KEY = "forkSchemaVersion";
 
 // Track per-adapter so reusing same adapter skips re-run, but new adapter (after reset) re-runs.
 const _migratedAdapters = new WeakSet();
@@ -53,21 +60,35 @@ function isFreshDb(adapter) {
   }
 }
 
+// The fork's migrations once counted as #2 and #3 of upstream. Only a database from that time has their
+// trigger without the fork's counter: its upstream part is at #1, and the fork's own are safe to run again.
+function leaveUpstreamNumbers(adapter) {
+  if (getMetaSync(adapter, FORK_VERSION_KEY) !== null) return;
+  if (!adapter.get(`SELECT 1 AS x FROM sqlite_master WHERE type = 'trigger' AND name = 'protect_requestAudit'`)) return;
+  adapter.transaction(() => {
+    setMetaSync(adapter, "schemaVersion", 1);
+    setMetaSync(adapter, FORK_VERSION_KEY, 0);
+  });
+}
+
 // ─── Versioned migrations runner (skip-version safe) ─────────────────────
-function runVersionedMigrations(adapter) {
+function runVersionedMigrations(adapter, migrations = MIGRATIONS, versionKey = "schemaVersion") {
   // Bootstrap _meta first so we can read schemaVersion
   adapter.exec(buildCreateTableSql("_meta", TABLES._meta));
 
-  const current = parseInt(getMetaSync(adapter, "schemaVersion", "0"), 10) || 0;
-  const target = latestVersion();
+  const current = parseInt(getMetaSync(adapter, versionKey, "0"), 10) || 0;
+  const target = migrations.at(-1)?.version ?? 0;
   if (current >= target) return { applied: 0, from: current, to: current };
 
-  const pending = MIGRATIONS.filter((m) => m.version > current);
+  // A restored older backup lacks requestDetails; migrations rely on every table existing.
+  for (const [name, def] of Object.entries(TABLES)) adapter.exec(buildCreateTableSql(name, def));
+
+  const pending = migrations.filter((m) => m.version > current);
   let lastApplied = current;
   for (const m of pending) {
     adapter.transaction(() => {
       m.up(adapter);
-      setMetaSync(adapter, "schemaVersion", m.version);
+      setMetaSync(adapter, versionKey, m.version);
     });
     lastApplied = m.version;
     console.log(`[DB][migrate] applied #${m.version} ${m.name}`);
@@ -113,14 +134,14 @@ function importLegacyMain(adapter, data) {
   if (!data || typeof data !== "object") return;
 
   if (data.settings) {
-    adapter.run(`INSERT INTO settings(id, data) VALUES(1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data`, [stringifyJson(data.settings)]);
+    adapter.run(`INSERT INTO settings(id, data) VALUES(1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data`, [stringifyJson(normalizeCapacityModels(data.settings))]);
   }
 
   importWithAssertion(adapter, "providerConnections", data.providerConnections || [], (c) => {
     const { id, provider, authType, name, email, priority, isActive, createdAt, updatedAt, ...rest } = c;
     adapter.run(
       `INSERT OR REPLACE INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, provider, authType || "oauth", name || null, email || null, priority || null, isActive === false ? 0 : 1, stringifyJson(rest), createdAt || new Date().toISOString(), updatedAt || new Date().toISOString()]
+      [id, provider, authType || "oauth", name || null, email || null, priority || null, isActive === false ? 0 : 1, stringifyJson(canonicalCodexLocks(provider, rest)), createdAt || new Date().toISOString(), updatedAt || new Date().toISOString()]
     );
   }, (c) => ({ id: c.id ?? null, provider: c.provider ?? null, name: c.name ?? null }));
 
@@ -150,19 +171,18 @@ function importLegacyMain(adapter, data) {
   importWithAssertion(adapter, "combos", data.combos || [], (c) => {
     adapter.run(
       `INSERT OR REPLACE INTO combos(id, name, kind, models, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?)`,
-      [c.id, c.name, c.kind || null, stringifyJson(c.models || []), c.createdAt || new Date().toISOString(), c.updatedAt || new Date().toISOString()]
+      [c.id, c.name, c.kind || null, stringifyJson(normalizeComboModels(c.models)), c.createdAt || new Date().toISOString(), c.updatedAt || new Date().toISOString()]
     );
   }, (c) => ({ id: c.id ?? null, name: c.name ?? null }));
 
-  for (const [alias, model] of Object.entries(data.modelAliases || {})) {
+  for (const [alias, model] of normalizeModelAliases(data.modelAliases)) {
     adapter.run(`INSERT OR REPLACE INTO kv(scope, key, value) VALUES('modelAliases', ?, ?)`, [alias, stringifyJson(model)]);
   }
-  for (const m of data.customModels || []) {
-    const k = `${m.providerAlias}|${m.id}|${m.type || "llm"}`;
+  for (const [k, m] of normalizeCustomModels(data.customModels)) {
     adapter.run(`INSERT OR REPLACE INTO kv(scope, key, value) VALUES('customModels', ?, ?)`, [k, stringifyJson(m)]);
   }
   for (const [tool, mappings] of Object.entries(data.mitmAlias || {})) {
-    adapter.run(`INSERT OR REPLACE INTO kv(scope, key, value) VALUES('mitmAlias', ?, ?)`, [tool, stringifyJson(mappings || {})]);
+    adapter.run(`INSERT OR REPLACE INTO kv(scope, key, value) VALUES('mitmAlias', ?, ?)`, [tool, stringifyJson(Object.fromEntries(normalizeModelAliases(mappings)))]);
   }
   for (const [provider, models] of Object.entries(data.pricing || {})) {
     adapter.run(`INSERT OR REPLACE INTO kv(scope, key, value) VALUES('pricing', ?, ?)`, [provider, stringifyJson(models || {})]);
@@ -198,7 +218,7 @@ function importLegacyUsage(adapter, data) {
 function importLegacyDisabled(adapter, data) {
   if (!data || typeof data.disabled !== "object") return;
   for (const [provider, ids] of Object.entries(data.disabled)) {
-    adapter.run(`INSERT OR REPLACE INTO kv(scope, key, value) VALUES('disabledModels', ?, ?)`, [provider, stringifyJson(ids || [])]);
+    adapter.run(`INSERT OR REPLACE INTO kv(scope, key, value) VALUES('disabledModels', ?, ?)`, [provider, stringifyJson((ids || []).map(id => normalizeCodexModelId(id, provider)))]);
   }
 }
 
@@ -206,7 +226,7 @@ function importLegacyDetails(adapter, data) {
   if (!data || !Array.isArray(data.records)) return;
   for (const r of data.records) {
     adapter.run(
-      `INSERT OR REPLACE INTO requestDetails(id, timestamp, provider, model, connectionId, status, data) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO requestDetails(id, timestamp, provider, model, connectionId, status, data) VALUES(?, ?, ?, ?, ?, ?, ?)`,
       [r.id, r.timestamp || new Date().toISOString(), r.provider || null, r.model || null, r.connectionId || null, r.status || null, stringifyJson(r)]
     );
   }
@@ -231,10 +251,11 @@ export async function runMigrationOnce(adapter) {
   // Detect a pending schema change via the central SCHEMA_VERSION const.
   // A lightweight backup is taken BEFORE any schema mutation below.
   const storedSchemaVer = parseInt(getMetaSync(adapter, "backupSchemaVersion", "0"), 10) || 0;
-  const schemaChanging = !fresh && storedSchemaVer < SCHEMA_VERSION;
+  const forkChanging = (parseInt(getMetaSync(adapter, FORK_VERSION_KEY, "0"), 10) || 0) < FORK_MIGRATIONS.at(-1).version;
+  const schemaChanging = !fresh && (storedSchemaVer < SCHEMA_VERSION || forkChanging);
   if (schemaChanging) {
     try {
-      const backupDir = makeBackupDir(`schema-${storedSchemaVer}-to-${SCHEMA_VERSION}`);
+      const backupDir = makeBackupDir(`schema-${storedSchemaVer}-to-${SCHEMA_VERSION}${forkChanging ? "-fork" : ""}`);
       backupDbLite(adapter, backupDir);
       pruneOldBackups();
       console.log(`[DB][migrate] pre-schema backup ${storedSchemaVer} → ${SCHEMA_VERSION}: ${backupDir}`);
@@ -244,7 +265,9 @@ export async function runMigrationOnce(adapter) {
   }
 
   // 1. Always run versioned migrations chain (skip-version safe)
+  leaveUpstreamNumbers(adapter);
   const migInfo = runVersionedMigrations(adapter);
+  runVersionedMigrations(adapter, FORK_MIGRATIONS, FORK_VERSION_KEY);
 
   // 2. Additive sync (auto add missing columns/indexes declared in TABLES)
   syncSchemaFromTables(adapter);

@@ -1,6 +1,11 @@
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
+import { normalizeCodexModelId } from "../../../shared/utils/codexModelId.js";
+
+export function normalizeComboModels(models) {
+  return Array.isArray(models) ? models.map((m) => normalizeCodexModelId(m)) : (models || []);
+}
 
 function rowToCombo(row) {
   if (!row) return null;
@@ -39,7 +44,7 @@ export async function createCombo(data) {
     id: uuidv4(),
     name: data.name,
     kind: data.kind || null,
-    models: data.models || [],
+    models: normalizeComboModels(data.models),
     createdAt: now,
     updatedAt: now,
   };
@@ -57,9 +62,10 @@ export async function updateCombo(id, data) {
     const row = db.get(`SELECT * FROM combos WHERE id = ?`, [id]);
     if (!row) return;
     const merged = { ...rowToCombo(row), ...data, updatedAt: new Date().toISOString() };
+    merged.models = normalizeComboModels(merged.models);
     db.run(
       `UPDATE combos SET name = ?, kind = ?, models = ?, updatedAt = ? WHERE id = ?`,
-      [merged.name, merged.kind, stringifyJson(merged.models || []), merged.updatedAt, id]
+      [merged.name, merged.kind, stringifyJson(merged.models), merged.updatedAt, id]
     );
     result = merged;
   });

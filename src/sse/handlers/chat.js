@@ -57,6 +57,7 @@ import {
 import { FUSION_PANEL_CANCELLED } from "open-sse/utils/abortUtils.js";
 import { createUsageCommitter } from "open-sse/utils/usageCommitter.js";
 import { saveRequestUsage } from "@/lib/usageDb.js";
+import { recordUserText } from "@/lib/auditPayload.js";
 
 /**
  * Handle chat completion request
@@ -83,6 +84,7 @@ async function handleChatInner(request, clientRawRequest, options, restrictedCon
   } else {
     try {
       body = await request.json();
+      recordUserText(request, body);
     } catch {
       log.warn("CHAT", "Invalid JSON body");
       return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
@@ -186,7 +188,8 @@ async function handleChatInner(request, clientRawRequest, options, restrictedCon
   }
 
   const clientSignal = isEnforceRestricted ? (request?.signal || null) : null;
-  const requestId = isEnforceRestricted ? crypto.randomUUID() : null;
+  // Audit requestId (withRequestAudit) doubles as the usage requestId.
+  const requestId = options?.requestId || (isEnforceRestricted ? crypto.randomUUID() : null);
   const persistPromises = [];
   const trackPersistPromise = (p) => {
     if (p && typeof p.then === "function") persistPromises.push(p);

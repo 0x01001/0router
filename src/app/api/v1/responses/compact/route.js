@@ -1,4 +1,6 @@
 import { handleChat } from "@/sse/handlers/chat.js";
+import { withRequestAudit } from "@/lib/requestAudit.js";
+import { recordUserText } from "@/lib/auditPayload.js";
 import { initTranslators } from "open-sse/translator/index.js";
 
 let initialized = false;
@@ -26,12 +28,15 @@ export async function OPTIONS() {
  */
 export async function POST(request) {
   await ensureInitialized();
-  const body = await request.json();
-  body._compact = true;
-  const newRequest = new Request(request.url, {
-    method: "POST",
-    headers: request.headers,
-    body: JSON.stringify(body)
+  return withRequestAudit(request, async (requestId) => {
+    const body = await request.json();
+    recordUserText(request, body);
+    body._compact = true;
+    const newRequest = new Request(request.url, {
+      method: "POST",
+      headers: request.headers,
+      body: JSON.stringify(body)
+    });
+    return handleChat(newRequest, null, { requestId });
   });
-  return await handleChat(newRequest);
 }

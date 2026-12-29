@@ -7,6 +7,7 @@ import {
   auditRestrictedEvent,
 } from "./index.js";
 import { readJsonBodyWithLimit } from "./payloadValidator.js";
+import { recordUserText } from "@/lib/auditPayload.js";
 
 const NO_RETRY_ENFORCE_STATUSES = new Set([400, 401, 403, 413, 415]);
 
@@ -94,6 +95,7 @@ export async function withRestrictedIngressRoute({
     });
   }
 
+  recordUserText(request, parsed.body);
   if (parsed.exceededLimit) {
     auditRestrictedEvent({
       mode: config.mode,

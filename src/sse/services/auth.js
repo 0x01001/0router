@@ -5,6 +5,7 @@ import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 import { invalidateClaudeUsageCache } from "open-sse/services/usage/claude.js";
 import { getAzureDeploymentPool } from "open-sse/providers/azureDeployment.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
+import { normalizeCodexModelId } from "@/shared/utils/codexModelId.js";
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
 import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
@@ -45,8 +46,10 @@ function githubMonthlyResetMs(status, errorText, provider) {
  * @param {string} [options.authType] - Require connections of the given authentication type
  */
 export async function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
-  const credentials = await selectProviderCredentials(provider, excludeConnectionIds, model, options);
   const providerId = resolveProviderId(provider);
+  // Model locks key on the canonical Codex id, so a legacy name reads the same lock.
+  model = normalizeCodexModelId(model, providerId);
+  const credentials = await selectProviderCredentials(provider, excludeConnectionIds, model, options);
   const recoverRateLimitLocks = RATE_LIMIT_RECOVERY[providerId];
   if (!recoverRateLimitLocks) return credentials;
 
@@ -71,7 +74,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
     ? excludeConnectionIds
     : (excludeConnectionIds ? new Set([excludeConnectionIds]) : new Set());
   const preferredConnectionId = options?.preferredConnectionId || null;
-  const requestedModel = options?.requestedModel || model;
+  const requestedModel = normalizeCodexModelId(options?.requestedModel || model, resolveProviderId(provider));
   const requiredAuthType = options?.authType;
   // Acquire mutex to prevent race conditions
   const currentMutex = selectionMutex;
@@ -140,7 +143,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
         if (data?.deploymentMode !== "pool" && azurePoolOwnsModel && data?.deployment !== model) return false;
       }
       const enabled = c.providerSpecificData?.enabledModels;
-      if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
+      if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.some((id) => normalizeCodexModelId(id, providerId) === requestedModel)) return false;
       // Antigravity: skip if live quota exhausted for this model
       if (isAntigravity && model && antigravityQuotaCache) {
         const connQuotas = antigravityQuotaCache.get(c.id);
@@ -343,7 +346,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   const reason = restrictedLog
     ? `Provider error [HTTP ${status || "unknown"}]`
     : (typeof errorText === "string" ? errorText.slice(0, 200) : "Provider error");
-  const lockUpdate = buildModelLockUpdate(githubResetAtMs || lockAll ? null : model, cooldownMs);
+  const lockUpdate = buildModelLockUpdate(githubResetAtMs || lockAll ? null : normalizeCodexModelId(model, providerId), cooldownMs);
 
   // keepLaterLocks: the repo compares against the stored expiry inside its transaction, so
   // concurrent 429s can't shorten a longer lock (a read-then-write here would race).
@@ -405,12 +408,13 @@ export async function clearAccountError(connectionId, currentConnection, model =
   const conn = currentConnection._connection || currentConnection;
   const now = Date.now();
   const allLockKeys = Object.keys(conn).filter(k => k.startsWith("modelLock_"));
+  const lockModel = normalizeCodexModelId(model, conn.provider);
 
   if (!conn.testStatus && !conn.lastError && allLockKeys.length === 0) return;
 
   // Keys to clear: current model's lock + all expired locks
   const keysToClear = allLockKeys.filter(k => {
-    if (model && k === `modelLock_${model}`) return true; // succeeded model
+    if (model && (k === `modelLock_${model}` || k === `modelLock_${lockModel}`)) return true; // succeeded model (legacy or canonical Codex key)
     if (model && k === "modelLock___all") return true;    // account-level lock
     const expiry = conn[k];
     return expiry && new Date(expiry).getTime() <= now;   // expired

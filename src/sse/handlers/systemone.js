@@ -15,6 +15,7 @@ import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import * as log from "../utils/logger.js";
 import { checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { saveRequestUsage } from "@/lib/usageDb.js";
+import { recordUserText } from "@/lib/auditPayload.js";
 
 /**
  * Handle System One (Jev) decision requests for the Next.js server.
@@ -22,10 +23,11 @@ import { saveRequestUsage } from "@/lib/usageDb.js";
  *
  * @param {Request} request
  */
-export async function handleSystemone(request) {
+export async function handleSystemone(request, requestId = null) {
   let body;
   try {
     body = await request.json();
+    recordUserText(request, body);
   } catch {
     log.warn("SYSTEMONE", "Invalid JSON body");
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
@@ -155,6 +157,7 @@ export async function handleSystemone(request) {
             total_tokens: result.usage.prompt_tokens + result.usage.completion_tokens,
           },
           status: "success",
+          ...(requestId ? { requestId } : {}),
         }).catch(() => {});
       }
       return result.response;

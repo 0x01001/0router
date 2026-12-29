@@ -3,8 +3,10 @@
 // ⚠️ AGENT/DEV NOTES:
 // - Backups are a best-effort safety net before schema migrations. There is NO
 //   automated restore path; recovery is manual (copy a backup file back).
-// - Backups intentionally EXCLUDE the `requestDetails` table (observability log,
-//   auto-pruned, non-critical) so a multi-hundred-MB DB backs up as a few MB.
+// - Backups intentionally EXCLUDE the rows of `requestDetails` (large append-only
+//   observability log) and `requestAudit` (what users typed). Their tables, indexes
+//   and triggers are kept (empty) so a copied-back backup stays schema-complete
+//   and restorable. `make backup` (scripts/backup-db.mjs) is the full, manual copy.
 // - Only the newest KEEP_BACKUPS are kept; older ones are pruned automatically.
 import fs from "node:fs";
 import path from "node:path";
@@ -13,8 +15,8 @@ import { timestampSlug, getAppVersion } from "./version.js";
 
 const KEEP_BACKUPS = 3;
 
-// Tables excluded from safety backups (large, non-critical, reproducible).
-const BACKUP_EXCLUDE_TABLES = ["requestDetails"];
+// Tables whose ROWS are excluded from safety backups (large and/or sensitive).
+const BACKUP_EXCLUDE_TABLES = new Set(["requestDetails", "requestAudit"]);
 
 export function makeBackupDir(label) {
   ensureDirs();
@@ -33,28 +35,62 @@ export function backupFile(srcPath, destDir, destName = null) {
   return dest;
 }
 
-// Lightweight DB backup via ATTACH: create an empty sqlite file, copy every
-// table EXCEPT the excluded ones into it. Avoids duplicating the huge
-// observability log, so the backup stays small regardless of DB size.
+const quoteIdent = (name) => `"${name.replace(/"/g, '""')}"`;
+
+// sqlite_master.sql is normalized ("CREATE [UNIQUE ]INDEX name ...", no IF NOT EXISTS,
+// no schema qualifier), so prefixing the object name retargets it at the attached DB.
+const toBakSchema = (sql) => sql.replace(/^CREATE\s+((?:UNIQUE\s+)?(?:TABLE|INDEX|TRIGGER|VIEW))\s+/i, "CREATE $1 bak.");
+
+// sql.js keeps the DB in memory and ATTACH would only write to its virtual FS:
+// copy the in-memory DB, drop+recreate excluded tables empty, write the file.
+function backupSqlJs(adapter, dest) {
+  const copy = new adapter.raw.constructor(adapter.raw.export());
+  try {
+    for (const name of BACKUP_EXCLUDE_TABLES) {
+      const objects = copy.exec(
+        `SELECT sql FROM sqlite_master WHERE tbl_name = ? AND sql IS NOT NULL ORDER BY type = 'table' DESC`,
+        [name],
+      )[0]?.values.map(([sql]) => sql);
+      if (!objects) continue;
+      // DROP TABLE removes rows without firing the BEFORE DELETE protection triggers.
+      copy.exec(`DROP TABLE ${quoteIdent(name)}`);
+      for (const sql of objects) copy.exec(sql);
+    }
+    copy.exec("VACUUM");
+    fs.writeFileSync(dest, Buffer.from(copy.export()));
+  } finally {
+    copy.close();
+  }
+}
+
+// Lightweight DB backup: a schema-complete copy (tables, indexes, triggers, views)
+// holding every row EXCEPT those of BACKUP_EXCLUDE_TABLES, so the backup stays
+// small regardless of observability-log size and carries no audit bodies.
 export function backupDbLite(adapter, destDir, destName = "data.sqlite") {
   const dest = path.join(destDir, destName);
   try { fs.rmSync(dest, { force: true }); } catch {}
+  if (adapter.driver === "sql.js") {
+    backupSqlJs(adapter, dest);
+    return dest;
+  }
   const escaped = dest.replace(/'/g, "''");
 
   adapter.exec(`ATTACH DATABASE '${escaped}' AS bak`);
   try {
-    const excluded = new Set(BACKUP_EXCLUDE_TABLES);
-    const tables = adapter
-      .all(`SELECT name, sql FROM main.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`)
-      .filter((t) => !excluded.has(t.name));
+    const objects = adapter.all(
+      `SELECT type, name, sql FROM main.sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'`,
+    );
+    const tables = objects.filter((o) => o.type === "table");
 
     adapter.transaction(() => {
       for (const t of tables) {
-        // Recreate table structure in backup DB, then copy rows.
-        const createSql = t.sql.replace(/CREATE TABLE\s+/i, "CREATE TABLE bak.");
-        adapter.exec(createSql);
-        adapter.exec(`INSERT INTO bak.${t.name} SELECT * FROM main.${t.name}`);
+        adapter.exec(toBakSchema(t.sql));
+        if (!BACKUP_EXCLUDE_TABLES.has(t.name)) {
+          adapter.exec(`INSERT INTO bak.${quoteIdent(t.name)} SELECT * FROM main.${quoteIdent(t.name)}`);
+        }
       }
+      // Indexes/views/triggers after the rows: faster bulk copy, and insert triggers stay quiet.
+      for (const o of objects) if (o.type !== "table") adapter.exec(toBakSchema(o.sql));
     });
   } finally {
     try { adapter.exec("DETACH DATABASE bak"); } catch {}

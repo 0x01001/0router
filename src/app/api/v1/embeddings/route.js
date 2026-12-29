@@ -1,4 +1,5 @@
 import { handleEmbeddings } from "@/sse/handlers/embeddings.js";
+import { withRequestAudit } from "@/lib/requestAudit.js";
 import {
   handleRestrictedOptions,
   withRestrictedIngressRoute,
@@ -16,11 +17,11 @@ export async function OPTIONS(request) {
  * POST /v1/embeddings - OpenAI-compatible embeddings endpoint
  */
 export async function POST(request) {
-  return withRestrictedIngressRoute({
+  return withRequestAudit(request, (requestId) => withRestrictedIngressRoute({
     request,
     defaultPathname: "/v1/embeddings",
     validatePayload: (body, config, ctx) => validateRestrictedEmbeddingsPayload(body, config, ctx),
-    runBaseline: () => handleEmbeddings(request),
-    runRestricted: (restrictedOptions) => handleEmbeddings(request, restrictedOptions),
-  });
+    runBaseline: () => handleEmbeddings(request, { requestId }),
+    runRestricted: (restrictedOptions) => handleEmbeddings(request, { ...restrictedOptions, requestId }),
+  }));
 }

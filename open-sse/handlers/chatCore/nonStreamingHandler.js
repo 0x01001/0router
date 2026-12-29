@@ -12,6 +12,7 @@ import { parseSSEToOpenAIResponse } from "./sseToJsonHandler.js";
 import { unwrapClineEnvelope } from "../../shared/clineEnvelope.js";
 import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, ensureEnforceUsageFallback, saveUsageStats, formatDoneLine, recordStage2ClientCancelUsage } from "./requestDetail.js";
 import { appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
+import { callResult } from "@/lib/auditPayload.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
@@ -237,7 +238,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
 /**
  * Handle non-streaming response from provider.
  */
-export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, reqTag, log, isRestrictedIngress = false, isEnforceRestricted = false, usageCommitter = null, requestId = null, onPersistError = null, trackPersistPromise = null, clientSignal = null }) {
+export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, reqTag, log, isRestrictedIngress = false, isEnforceRestricted = false, usageCommitter = null, requestId = null, onPersistError = null, trackPersistPromise = null, clientSignal = null }) {
   trackDone();
   const restrictedLog = isRestrictedIngress || isEnforceRestricted || isInRestrictedLogContext();
   const contentType = providerResponse.headers.get("content-type") || "";
@@ -429,16 +430,10 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     latency: { ttft: totalLatency, total: totalLatency },
     tokens: usage || { prompt_tokens: 0, completion_tokens: 0 },
     request: extractRequestConfig(body, stream),
-    providerRequest: finalBody || translatedBody || null,
-    providerResponse: responseBody || null,
-    response: {
-      content: translatedResponse?.choices?.[0]?.message?.content || translatedResponse?.content || null,
-      thinking: translatedResponse?.choices?.[0]?.message?.reasoning_content || translatedResponse?.reasoning_content || null,
-      finish_reason: translatedResponse?.choices?.[0]?.finish_reason || "unknown"
-    },
+    response: callResult("success"),
     pxpipe,
     status: "success"
-  }, { endpoint: clientRawRequest?.endpoint || null }, { isRestrictedIngress: restrictedLog })).catch(err => {
+  }, { endpoint: clientRawRequest?.endpoint || null }, { isRestrictedIngress: restrictedLog }), apiKey).catch(err => {
     console.error("[RequestDetail] Failed to save:", restrictedLog ? formatSafeErrorForLog(err, null, true) : err.message);
   });
 

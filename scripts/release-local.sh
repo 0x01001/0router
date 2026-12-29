@@ -35,6 +35,9 @@ OLD_CLI_WAS_RUNNING=0
 SERVICE_STOPPED=0
 CLI_UPDATED=0
 OLD_CLI_COMMAND=""
+CLI_HOST=""
+HEALTH_HOST="127.0.0.1"
+BUILD_DATA_DIR=""
 BASE_VERSION=""
 CURRENT_PATCH_NUMBER=0
 NEXT_PATCH_NUMBER=0
@@ -166,6 +169,15 @@ capture_cli_state() {
   OLD_CLI_COMMAND="$(ps -p "$pid" -o command= 2>/dev/null || true)"
   [[ -n "$OLD_CLI_COMMAND" ]] || fail "Could not capture command for CLI PID $pid"
   OLD_CLI_WAS_RUNNING=1
+  # Without --host, cli.js listens on every interface: a restart must repeat it.
+  if [[ "$OLD_CLI_COMMAND" =~ .*[[:space:]](--host|-H)[[:space:]]+([^[:space:]]+) ]]; then
+    CLI_HOST="${BASH_REMATCH[2]}"
+    case "$CLI_HOST" in
+      0.0.0.0|::) ;;
+      *:*) HEALTH_HOST="[$CLI_HOST]" ;;
+      *) HEALTH_HOST="$CLI_HOST" ;;
+    esac
+  fi
   log "Detected running CLI PID $pid"
 }
 
@@ -182,7 +194,7 @@ wait_for_health() {
   local deadline=$((SECONDS + HEALTH_TIMEOUT))
   local status
   while [[ "$SECONDS" -lt "$deadline" ]]; do
-    status="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 3 "http://127.0.0.1:$PORT/v1/models" || true)"
+    status="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 3 "http://$HEALTH_HOST:$PORT/v1/models" || true)"
     [[ "$status" == "200" ]] && return 0
     sleep 1
   done
@@ -191,11 +203,7 @@ wait_for_health() {
 
 start_cli() {
   local -a command
-  if [[ "$OLD_CLI_WAS_RUNNING" -eq 1 ]]; then
-    command=("$NODE_BIN" "$CLI_JS" --tray --skip-update --port "$PORT")
-  else
-    command=("$NODE_BIN" "$CLI_JS" --tray --skip-update --port "$PORT")
-  fi
+  command=("$NODE_BIN" "$CLI_JS" --tray --skip-update --port "$PORT" ${CLI_HOST:+--host "$CLI_HOST"})
 
   log "Starting: $(quote_command "${command[@]}")"
   (
@@ -337,7 +345,7 @@ strict_cursor_probe() {
   log "Running strict cu/default content probe"
   curl --silent --show-error --no-buffer --max-time 45 \
     --request POST \
-    --url "http://127.0.0.1:$PORT/v1/chat/completions" \
+    --url "http://$HEALTH_HOST:$PORT/v1/chat/completions" \
     --header "Authorization: Bearer $key" \
     --header 'Content-Type: application/json' \
     --data-raw '{"model":"cu/default","stream":true,"temperature":0,"messages":[{"role":"user","content":"Translate into Vietnamese. Return only the translation: Hello, this is a streaming response test."}]}' \
@@ -349,6 +357,7 @@ strict_cursor_probe() {
 rollback() {
   local cause_status="$?"
   trap - ERR INT TERM EXIT
+  [[ -z "$BUILD_DATA_DIR" ]] || rm -rf -- "$BUILD_DATA_DIR"
 
   [[ "$RELEASE_OK" -eq 0 ]] || exit "$cause_status"
 
@@ -455,6 +464,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 [release] Backup directory: $BACKUP_DIR
 [release] Data directory:   $DATA_DIR (preserved)
 [release] Port:             $PORT
+[release] Listen host:      ${CLI_HOST:-0.0.0.0 (all interfaces)}
 [release] Node:             $NODE_BIN
 [release] Launcher sync:    $LAUNCHER_ITEMS (+ npm deps unless SKIP_DEPS=1)
 [release] Run tests:        $RUN_TESTS
@@ -495,10 +505,13 @@ else
 fi
 
 log "Building production CLI bundle"
+# The build opens and migrates the database in DATA_DIR: keep it off the live one.
+BUILD_DATA_DIR="$(mktemp -d)"
 (
   cd "$ROOT_DIR"
-  npm --prefix cli run build
+  DATA_DIR="$BUILD_DATA_DIR" npm --prefix cli run build
 )
+rm -rf -- "$BUILD_DATA_DIR"
 verify_built_bundle
 if [[ "$RUN_TESTS" == "1" ]]; then
   log "Running post-build restricted-ingress HTTP smoke check against $SOURCE_APP"
@@ -533,7 +546,7 @@ if ! wait_for_health; then
 fi
 log "Server health check passed"
 
-if ! curl --silent --show-error --max-time 10 "http://127.0.0.1:$PORT/v1/models" | \
+if ! curl --silent --show-error --max-time 10 "http://$HEALTH_HOST:$PORT/v1/models" | \
   "$NODE_BIN" -e "let s='';process.stdin.on('data',d=>s+=d);process.stdin.on('end',()=>{try{const j=JSON.parse(s);const ok=(j.data||[]).some(x=>x.id==='cu/default');process.exit(ok?0:1)}catch{process.exit(1)}})"; then
   fail "Model catalog does not expose cu/default"
 fi

@@ -1,4 +1,6 @@
 import { handleChat } from "@/sse/handlers/chat.js";
+import { withRequestAudit } from "@/lib/requestAudit.js";
+import { recordUserText } from "@/lib/auditPayload.js";
 import {
   clearAccountError,
   getProviderCredentials,
@@ -53,7 +55,10 @@ export async function OPTIONS() {
  */
 export async function POST(request, { params }) {
   await ensureInitialized();
+  return withRequestAudit(request, (requestId) => handleGeminiPost(request, params, requestId));
+}
 
+async function handleGeminiPost(request, params, requestId) {
   try {
     const { path } = await params;
     // path = ["provider", "model:action"] or ["model:action"]
@@ -84,6 +89,7 @@ export async function POST(request, { params }) {
     }
 
     const body = await request.json();
+    recordUserText(request, body);
 
     if (isGeminiNativeTtsRequest(model, body)) {
       return await forwardGeminiNativeRequest(request, body, model, action);
@@ -104,7 +110,7 @@ export async function POST(request, { params }) {
       body: JSON.stringify(convertedBody),
     });
 
-    const response = await handleChat(newRequest);
+    const response = await handleChat(newRequest, null, { requestId });
 
     if (stream) {
       // Transform OpenAI SSE => Gemini SSE on the fly.

@@ -17,6 +17,7 @@ import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
+import { callResult } from "@/lib/auditPayload.js";
 import { getExecutor } from "../executors/index.js";
 import { supportsGrokCliReasoningEffort } from "../config/grokCli.js";
 import { buildRequestDetail, extractRequestConfig, recordStage2ClientCancelUsage } from "./chatCore/requestDetail.js";
@@ -512,11 +513,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       latency: { ttft: 0, total: Date.now() - requestStartTime },
       tokens: { prompt_tokens: 0, completion_tokens: 0 },
       request: extractRequestConfig(body, stream),
-      providerRequest: translatedBody || null,
-      response: { error: error.message || String(error), status: aborted ? 499 : 502, thinking: null },
+      response: callResult("error", error.message || String(error)),
       pxpipe: pxpipeSummary,
       status: "error"
-    }, {}, { isRestrictedIngress: restrictedLog })).catch(() => { });
+    }, {}, { isRestrictedIngress: restrictedLog }), apiKey).catch(() => { });
 
     if (aborted) {
       streamController?.handleError?.(error);
@@ -608,11 +608,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       latency: { ttft: 0, total: Date.now() - requestStartTime },
       tokens: { prompt_tokens: 0, completion_tokens: 0 },
       request: extractRequestConfig(body, stream),
-      providerRequest: finalBody || translatedBody || null,
-      response: { error: message, status: statusCode, thinking: null },
+      response: callResult("error", message),
       pxpipe: pxpipeSummary,
       status: "error"
-    }, {}, { isRestrictedIngress: restrictedLog })).catch(() => { });
+    }, {}, { isRestrictedIngress: restrictedLog }), apiKey).catch(() => { });
 
     const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
     const safeErrMsg = restrictedLog ? formatSafeErrorForLog(message, statusCode, true) : errMsg;
@@ -626,7 +625,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   }
 
   const sharedCtx = {
-    provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log,
+    provider, model, body, stream, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log,
     isRestrictedIngress: restrictedLog, isEnforceRestricted, usageCommitter, requestId, onPersistError, trackPersistPromise, clientSignal,
   };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });

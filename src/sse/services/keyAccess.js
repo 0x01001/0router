@@ -31,6 +31,7 @@ import { isKeyExpired, keyLimitStatus, formatLimitAmount } from "@/shared/utils/
 import { getCombos } from "@/lib/db/repos/combosRepo.js";
 import { getModelInfo, getComboModels } from "./model.js";
 import { resolveProviderId } from "@/shared/constants/providers.js";
+import { normalizeCodexModelId } from "@/shared/utils/codexModelId.js";
 import {
   KEY_ACCESS_COMBO_OWNER,
   KEY_ACCESS_PROVIDER_AS_MODEL_KINDS,
@@ -41,7 +42,8 @@ import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import * as log from "../utils/logger.js";
 
 const lower = (s) => String(s).toLowerCase();
-const canonicalModel = (provider, model) => lower(`${provider}/${model}`);
+// Codex "gpt-x-high" and "gpt-x(high)" are one target, so allow lists saved in either form keep matching.
+const canonicalModel = (provider, model) => `${lower(provider)}/${normalizeCodexModelId(lower(model), lower(provider))}`;
 
 /**
  * The client key, read from the same places and in the same order as the

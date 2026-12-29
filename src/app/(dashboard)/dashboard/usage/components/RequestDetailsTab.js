@@ -496,7 +496,7 @@ export default function RequestDetailsTab() {
                   Content
                 </h4>
                 <pre className="max-h-[300px] max-w-full overflow-auto rounded-lg border border-black/5 bg-black/5 p-3 font-mono text-xs text-text-main dark:border-white/5 dark:bg-white/5 sm:p-4">
-                  {selectedDetail.response?.content || "[No content]"}
+                  {selectedDetail.response?.error || selectedDetail.response?.content || selectedDetail.response?.result || "[No content]"}
                 </pre>
               </CollapsibleSection>
             </div>

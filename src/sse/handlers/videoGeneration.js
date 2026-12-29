@@ -15,6 +15,7 @@ import { updateProviderCredentials, checkAndRefreshToken } from "../services/tok
 
 const NO_AUTH_VIDEO_PROVIDERS = new Set(["veoaifree-web"]);
 import * as log from "../utils/logger.js";
+import { recordUserText } from "@/lib/auditPayload.js";
 
 // Video generation is xAI-only today; requests without a provider prefix
 // (bare model id, or multipart bodies we deliberately don't parse) land here.
@@ -55,6 +56,15 @@ async function requireValidApiKey(request) {
   return null;
 }
 
+// Finds one text field without parsing the form: that would copy the uploaded video.
+function multipartText(buf, contentType, name) {
+  const boundary = /boundary="?([^";]+)/i.exec(contentType)?.[1];
+  const header = buf.indexOf(`form-data; name="${name}"\r\n`);
+  const start = header < 0 ? -1 : buf.indexOf("\r\n\r\n", header);
+  const end = start < 0 || !boundary ? -1 : buf.indexOf(`\r\n--${boundary}`, start + 4);
+  return end < 0 ? null : buf.toString("utf8", start + 4, end);
+}
+
 /**
  * Read the request body once, byte-preserving.
  * JSON bodies are additionally parsed so the `model` provider prefix can be
@@ -70,11 +80,13 @@ async function readForwardableBody(request) {
     } catch {
       return { error: errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body") };
     }
+    recordUserText(request, parsed);
     return { raw, parsed, contentType };
   }
   // Multipart (or any other content type): forward the exact bytes — parsing
   // and re-encoding FormData would change the multipart boundary.
   const buf = Buffer.from(await request.arrayBuffer());
+  recordUserText(request, { prompt: multipartText(buf, contentType, "prompt") });
   return { raw: buf, parsed: null, contentType };
 }
 

@@ -92,6 +92,13 @@ async function initAdapter() {
   if (!adapter) adapter = await trySqlJs();
   if (!adapter) throw new Error("[DB] No SQLite driver available (bun/better/node/sql.js all failed)");
 
+  // A previous sql.js run may have crashed with journaled commits not yet folded
+  // into the file; a native driver must replay them before anything else reads.
+  if (adapter.driver !== "sql.js") {
+    const { replaySqlJsJournal } = await import("./adapters/sqljsAdapter.js");
+    replaySqlJsJournal(adapter, DATA_FILE);
+  }
+
   adapter = withNullByteSafeParams(adapter);
 
   if (!state.logged) {
@@ -101,6 +108,14 @@ async function initAdapter() {
 
   const { runMigrationOnce } = await import("./migrate.js");
   await runMigrationOnce(adapter);
+
+  const { reconcileStaleAudits } = await import("./repos/requestAuditRepo.js");
+  try {
+    reconcileStaleAudits(adapter);
+  } catch (e) {
+    // Leaves pending rows pending; retried next boot. Never loses audit data.
+    console.error(`[DB] request audit reconcile failed: ${e.message}`);
+  }
   return adapter;
 }
 

@@ -758,8 +758,7 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const slotErr = acquireInflightSlot("sk-db-err", 1);
     const { auditRestrictedEvent } = await import("../../../src/lib/security/restrictedIngress/index.js");
-    const origTx = db.transaction.bind(db);
-    db.transaction = () => { throw new Error("SQLITE_FULL_TEST"); };
+    db.exec("ALTER TABLE usageDaily RENAME TO hidden");
     const persistWithError = saveRequestUsage(
       { provider: "openai", model: "gpt-4o", apiKey: "sk-db-err", tokens: { prompt_tokens: 5, completion_tokens: 5 }, usageCallId: "c-err" },
       { throwOnError: true }
@@ -771,7 +770,7 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
       releaseOnce: slotErr.releaseOnce,
       waitForPersistence: () => persistWithError,
     });
-    db.transaction = origTx;
+    db.exec("ALTER TABLE hidden RENAME TO usageDaily");
 
     expect(getInflightCount("sk-db-err")).toBe(0);
     const auditFile = path.join(tmpDataDir, "logs", "ingress-audit.jsonl");

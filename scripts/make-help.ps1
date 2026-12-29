@@ -10,6 +10,8 @@ $lines = @(
   '  make release-dry-run  Print the release plan without changing anything.'
   '  make release-check    Validate script syntax and run the dry-run preflight.'
   '  make deploy-dry-run   Print the deploy (release) plan without changing anything.'
+  '  make backup           Copy the DB to DATA_DIR/backups, then clear request history (keeps usage stats and settings).'
+  '  make clear            Shrink the DB file (VACUUM), deletes no record. Writes wait a few seconds meanwhile.'
   ''
   'Step by step (Windows / macOS / Linux):'
   '  1. make install                                          (first time only)'

@@ -1,12 +1,23 @@
 # Unreleased
 
 ## Features
+- **Request history**: signed-in dashboard users can trace API-key requests at `/api/usage/request-audit` by `apiKeyName`, `apiKeyId` or `requestId`. A record keeps only the newest text the user typed (no system prompt, tools, tool results, media or earlier turns) and `success`, or `fail` with the error, including errors reported inside a stream that began with HTTP 200. A text over 1 million characters keeps its start and is stored as `{ text, truncated: true, originalLength }`. Credentials in the text and the error are masked. This only concerns the stored record: requests and responses pass through unchanged. Safety backups exclude this table. History no longer expires automatically; use `make backup` to save and clear it.
+- **Request details**: records keep the same two things, the user's text and the result, instead of the full request, provider request, provider response and reply. Existing records are not rewritten.
+- **Database**: migrations of this fork are counted by `forkSchemaVersion`, apart from upstream 9router's `schemaVersion`, so migrations pulled from upstream are never skipped. Databases that used the shared numbers are converted on the next start.
+- **Database**: `make backup` saves a snapshot of the whole database to `DATA_DIR/backups` (readable by the owner only, never deleted automatically), then clears `requestAudit` and `requestDetails` in small steps while the gateway keeps running. The file keeps its size and new records reuse the freed space; `make clear` shrinks it without deleting any record, and makes writes wait a few seconds meanwhile. Usage statistics, accounts, API keys, combos and settings stay. If the copy fails, nothing is cleared.
 - **Dashboard**: login sessions default to 7 days and can be configured with `DASHBOARD_SESSION_TTL_SECONDS` (up to 30 days).
 
 ## Fixes
+- **Codex**: copied and saved model IDs use `(high)` or `-fast(high)` instead of `-high` or `-high-fast`. Legacy `-high` and `-high-fast` IDs are normalized to the same form, so saved combos keep resolving.
 - **Quota**: Codex and Claude only reopen quota windows confirmed available. A delayed usage check no longer clears newer errors or unrelated model limits.
 - **Cursor**: preserve HTTP errors when retrying an empty turn and report connection failures before the first stream event instead of returning an empty HTTP 200.
 - **Codex**: retry or switch accounts when an upstream overload is reported through the SSE `event: error` field alone.
+- **Database**: with the `sql.js` driver, `data.sqlite` and its journal are readable by the owner only. Restoring a safety backup made before the request history table no longer stops the gateway from starting. A transaction that meets another writer, such as the request history worker, waits for it instead of failing with `database is locked`.
+- **Usage**: token usage is saved on a separate thread. A database locked by another process no longer pauses every request and stream; usage waits up to 60 seconds for the lock instead of being lost after 5, and still counts towards the key's limit meanwhile.
+- **Request history**: an audit now waits up to 10 minutes for a locked database instead of being lost after 1 second, and more than 32 requests at once no longer go unrecorded. Waiting audits hold at most 64 million characters; beyond that only their texts are left out. The gateway still stops within seconds while the database is locked.
+- **Request details**: the caller's gateway key and credentials typed in plain text are masked before a record is stored. Existing records are not rewritten. While another process holds the database lock, records wait and are retried instead of pausing every request for up to 5 seconds per attempt.
+- **Release**: `make release` restarts the gateway with the `--host` it was running with, also when it rolls back. It used to drop it, so a gateway limited to `127.0.0.1` came back open to the whole network. `make release-dry-run` shows the address. The build now uses a temporary `DATA_DIR` instead of migrating the live database while the old gateway is still serving.
+- **Packaging**: the `9router` CLI package is private (`private: true`). Its `publish:cli` and `prepublishOnly` scripts and the root `cli:publish` script are removed; `npm run cli:pack` still builds the tarball.
 - **Cursor**: parse the Connect end-of-stream trailer from AgentService so billing/quota/auth failures (e.g. `ERROR_USAGE_PRICING_REQUIRED` "buy credits") surface as HTTP 402/429/401 with Cursor's message instead of an empty 200 completion with 0 tokens; account fallback and cooldown now trigger
 
 # v0.6.1 (2026-12-11)

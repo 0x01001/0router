@@ -5,6 +5,8 @@
 // to bump only skips that backup — it does NOT break the additive auto-sync.
 export const SCHEMA_VERSION = 3;
 
+export const BUSY_TIMEOUT_MS = 5000;
+
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -12,7 +14,7 @@ PRAGMA temp_store = MEMORY;
 PRAGMA mmap_size = 30000000;
 PRAGMA cache_size = -64000;
 PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
+PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};
 `;
 
 // Declarative current schema. Used by syncSchemaFromTables() to
@@ -146,6 +148,24 @@ export const TABLES = {
       dateKey: "TEXT PRIMARY KEY",
       data: "TEXT NOT NULL",
     },
+  },
+  requestAudit: {
+    columns: {
+      requestId: "TEXT PRIMARY KEY NOT NULL",
+      apiKeyId: "TEXT",
+      apiKeyName: "TEXT",
+      timestamp: "TEXT NOT NULL",
+      endpoint: "TEXT NOT NULL",
+      request: "TEXT NOT NULL",
+      response: "TEXT",
+      status: "TEXT NOT NULL",
+      httpStatus: "INTEGER",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_audit_key ON requestAudit(apiKeyId, timestamp DESC)",
+      "CREATE INDEX IF NOT EXISTS idx_audit_name ON requestAudit(apiKeyName, timestamp DESC)",
+      "CREATE INDEX IF NOT EXISTS idx_audit_ts ON requestAudit(timestamp DESC)",
+    ],
   },
   requestDetails: {
     columns: {

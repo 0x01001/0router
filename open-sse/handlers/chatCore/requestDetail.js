@@ -1,26 +1,13 @@
 import crypto from "node:crypto";
 import { saveRequestUsage, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
+import { userText } from "@/lib/auditPayload.js";
 import { COLORS } from "../../utils/stream.js";
 import { canonicalizeUsage, estimateInputTokens, estimateOutputTokens } from "../../utils/usageTracking.js";
 import { isInRestrictedLogContext } from "../../utils/restrictedLogContext.js";
 
-const OPTIONAL_PARAMS = [
-  "temperature", "top_p", "top_k",
-  "max_tokens", "max_completion_tokens",
-  "thinking", "reasoning", "enable_thinking",
-  "presence_penalty", "frequency_penalty",
-  "seed", "stop", "tools", "tool_choice",
-  "response_format", "prediction", "store", "metadata",
-  "n", "logprobs", "top_logprobs", "logit_bias",
-  "user", "parallel_tool_calls"
-];
-
+/** The system prompt, tools and earlier turns stay out of the record: they made up nearly all of its size. */
 export function extractRequestConfig(body, stream) {
-  const config = { messages: body.messages || [], model: body.model, stream };
-  for (const param of OPTIONAL_PARAMS) {
-    if (body[param] !== undefined) config[param] = body[param];
-  }
-  return config;
+  return { model: body.model, stream, text: userText(body) };
 }
 
 export function extractUsageFromResponse(responseBody) {
@@ -91,8 +78,6 @@ export function buildRequestDetail(base, overrides = {}, options = null) {
     latency: base.latency || { ttft: 0, total: 0 },
     tokens: base.tokens || { prompt_tokens: 0, completion_tokens: 0 },
     request: base.request,
-    providerRequest: base.providerRequest || null,
-    providerResponse: base.providerResponse || null,
     response: base.response || {},
     pxpipe: base.pxpipe || undefined,
     status: base.status || "success",
@@ -121,8 +106,6 @@ export function buildRequestDetail(base, overrides = {}, options = null) {
         model: reqObj.model ?? merged.model,
         stream: Boolean(reqObj.stream),
       },
-      providerRequest: null,
-      providerResponse: null,
       response: {
         type: respObj.type || (merged.status === "error" ? "error" : "json"),
         redacted: true,

@@ -40,7 +40,7 @@ ifneq ($(strip $(NODE_BIN)),)
 export NODE_BIN
 endif
 
-.PHONY: help install build deploy deploy-only deploy-only-dry-run release release-strict release-no-test release-dry-run release-check deploy-dry-run
+.PHONY: help install build backup clear deploy deploy-only deploy-only-dry-run release release-strict release-no-test release-dry-run release-check deploy-dry-run
 
 ifeq ($(OS),Windows_NT)
 help:
@@ -59,6 +59,8 @@ help:
 	  '  make release-dry-run  Print the release plan without changing anything.' \
 	  '  make release-check    Validate script syntax and run the dry-run preflight.' \
 	  '  make deploy-dry-run   Print the deploy (release) plan without changing anything.' \
+	  '  make backup           Copy the DB to DATA_DIR/backups, then clear request history (keeps usage stats and settings).' \
+	  '  make clear            Shrink the DB file (VACUUM), deletes no record. Writes wait a few seconds meanwhile.' \
 	  '' \
 	  'Step by step (macOS / Linux):' \
 	  '  0. Prereqs: node, npm, make, curl, lsof' \
@@ -84,6 +86,12 @@ install:
 
 build:
 	npm --prefix cli run build
+
+backup:
+	@"$(or $(NODE_BIN),node)" --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/backup-db.mjs
+
+clear:
+	@"$(or $(NODE_BIN),node)" --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/clear-db.mjs
 
 # `make deploy` = full release: test + build (bakes the next patch #) + deploy.
 # A copy-only deploy shipped stale cli/app bundles; that is now `deploy-only`.

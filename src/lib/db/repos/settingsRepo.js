@@ -1,3 +1,4 @@
+import { normalizeCodexModelId } from "../../../shared/utils/codexModelId.js";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 
@@ -40,7 +41,6 @@ const DEFAULT_SETTINGS = {
   samlAttributeEmail: "email",
   samlAttributeName: "name",
   enableObservability: false,
-  observabilityMaxRecords: 1000,
   observabilityBatchSize: 20,
   observabilityFlushIntervalMs: 5000,
   observabilityMaxJsonSize: 5,
@@ -119,6 +119,18 @@ export async function getSettings() {
   return mergeWithDefaults(raw);
 }
 
+export function normalizeCapacityModels(settings) {
+  const adapter = settings.capacityAdapter;
+  if (!adapter) return settings;
+  let next = adapter;
+  for (const [key, entry] of Object.entries(adapter)) {
+    if (!Array.isArray(entry?.models) || !entry.models.some(id => normalizeCodexModelId(id) !== id)) continue;
+    if (next === adapter) next = { ...adapter };
+    next[key] = { ...entry, models: entry.models.map(id => normalizeCodexModelId(id)) };
+  }
+  return next === adapter ? settings : { ...settings, capacityAdapter: next };
+}
+
 // Atomic read-merge-write inside transaction (prevents losing concurrent updates)
 export async function updateSettings(updates) {
   const db = await getAdapter();
@@ -126,7 +138,7 @@ export async function updateSettings(updates) {
   db.transaction(function () {
     const row = db.get(`SELECT data FROM settings WHERE id = 1`);
     const current = row ? parseJson(row.data, {}) : {};
-    next = { ...current, ...updates };
+    next = normalizeCapacityModels({ ...current, ...updates });
     db.run(
       `INSERT INTO settings(id, data) VALUES(1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data`,
       [stringifyJson(next)],

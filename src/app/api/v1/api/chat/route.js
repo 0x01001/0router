@@ -1,4 +1,5 @@
 import { handleChat } from "@/sse/handlers/chat.js";
+import { withRequestAudit } from "@/lib/requestAudit.js";
 import { initTranslators } from "open-sse/translator/index.js";
 import { transformToOllama } from "open-sse/utils/ollamaTransform.js";
 
@@ -31,7 +32,7 @@ export async function POST(request) {
     modelName = body.model || "llama3.2";
   } catch {}
 
-  const response = await handleChat(request);
-  return transformToOllama(response, modelName);
+  return withRequestAudit(request, async (requestId) =>
+    transformToOllama(await handleChat(request, null, { requestId }), modelName));
 }
 

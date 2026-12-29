@@ -32,6 +32,7 @@ import {
 import { estimateInputTokens } from "open-sse/utils/usageTracking.js";
 import { verifyResolvedLeafTarget } from "@/lib/security/restrictedIngress/endpointKindGuard.js";
 import { authorizeRestrictedEndpointRequest } from "@/lib/security/restrictedIngress/authorizeEndpoint.js";
+import { recordUserText } from "@/lib/auditPayload.js";
 import {
   runWithRestrictedLogContext,
   isInRestrictedLogContext,
@@ -73,6 +74,7 @@ async function handleEmbeddingsInner(request, options, restrictedConfig, isRestr
   } else {
     try {
       body = await request.json();
+      recordUserText(request, body);
     } catch {
       log.warn("EMBEDDINGS", "Invalid JSON body");
       return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
@@ -152,7 +154,8 @@ async function handleEmbeddingsInner(request, options, restrictedConfig, isRestr
   }
 
   const clientSignal = isEnforceRestricted ? (request?.signal || null) : null;
-  const requestId = isEnforceRestricted ? crypto.randomUUID() : null;
+  // Audit requestId (withRequestAudit) doubles as the usage requestId.
+  const requestId = options?.requestId || (isEnforceRestricted ? crypto.randomUUID() : null);
   const onPersistError = isEnforceRestricted
     ? (err, entry) => {
         auditRestrictedEvent({

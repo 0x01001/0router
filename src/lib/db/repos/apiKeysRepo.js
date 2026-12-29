@@ -1,5 +1,6 @@
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
+import { getPendingUsage } from "./usageWriter.js";
 import { keyAccessFromColumns, keyAccessToColumns } from "@/shared/utils/keyAccess.js";
 import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
 import { isKeyExpired, limitPeriodBounds } from "@/shared/utils/keyLimits.js";
@@ -115,5 +116,7 @@ export async function getApiKeyPeriodUsage(key, reset, now = new Date()) {
      FROM usageHistory WHERE apiKey = ?${start ? " AND timestamp >= ?" : ""}`,
     start ? [key, start.toISOString()] : [key]
   );
-  return { cost: row?.cost || 0, tokens: row?.tokens || 0 };
+  // Usage still being saved counts too: a locked database must not lift the limit.
+  const waiting = getPendingUsage(key, start?.toISOString());
+  return { cost: (row?.cost || 0) + waiting.cost, tokens: (row?.tokens || 0) + waiting.tokens };
 }

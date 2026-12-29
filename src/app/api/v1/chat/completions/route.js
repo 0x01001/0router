@@ -1,4 +1,5 @@
 import { handleChat } from "@/sse/handlers/chat.js";
+import { withRequestAudit } from "@/lib/requestAudit.js";
 import { initTranslators } from "open-sse/translator/index.js";
 import {
   handleRestrictedOptions,
@@ -28,11 +29,11 @@ export async function OPTIONS(request) {
 export async function POST(request) {
   await ensureInitialized();
 
-  return withRestrictedIngressRoute({
+  return withRequestAudit(request, (requestId) => withRestrictedIngressRoute({
     request,
     defaultPathname: "/v1/chat/completions",
     validatePayload: (body) => validateRestrictedChatPayload(body),
-    runBaseline: () => handleChat(request),
-    runRestricted: (restrictedOptions) => handleChat(request, null, restrictedOptions),
-  });
+    runBaseline: () => handleChat(request, null, { requestId }),
+    runRestricted: (restrictedOptions) => handleChat(request, null, { ...restrictedOptions, requestId }),
+  }));
 }

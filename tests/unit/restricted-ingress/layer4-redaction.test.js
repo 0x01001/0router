@@ -152,8 +152,8 @@ describe("Phase 4 — Layer 4 Two-Layer Redaction (AsyncLocalStorage & formatSaf
       expect(restrictedDetail.model).toBe("gpt-4o");
       expect(restrictedDetail.endpoint).toBe("/v1/chat/completions");
       expect(restrictedDetail.request).toEqual({ model: "gpt-4o", stream: true });
-      expect(restrictedDetail.providerRequest).toBeNull();
-      expect(restrictedDetail.providerResponse).toBeNull();
+      expect(restrictedDetail).not.toHaveProperty("providerRequest");
+      expect(restrictedDetail).not.toHaveProperty("providerResponse");
       expect(restrictedDetail.response).toEqual({ type: "streaming", redacted: true });
 
       saveUsageStats({

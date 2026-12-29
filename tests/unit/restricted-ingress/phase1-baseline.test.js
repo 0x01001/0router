@@ -183,8 +183,7 @@ describe("Phase 1 — Baseline Security Patches", () => {
       expect(planStr).toContain("idx_uh_call_id");
 
       // Verify throwOnError propagates DB errors instead of swallowing them
-      const origTx = db.transaction.bind(db);
-      db.transaction = () => { throw new Error("SQLITE_BUSY_SIMULATED"); };
+      db.exec("ALTER TABLE usageDaily RENAME TO hidden");
       await expect(
         saveRequestUsage({
           provider: "openai",
@@ -192,8 +191,8 @@ describe("Phase 1 — Baseline Security Patches", () => {
           tokens: { prompt_tokens: 1, completion_tokens: 1 },
           usageCallId: "call-err",
         }, { throwOnError: true })
-      ).rejects.toThrow("SQLITE_BUSY_SIMULATED");
-      db.transaction = origTx;
+      ).rejects.toThrow("no such table: usageDaily");
+      db.exec("ALTER TABLE hidden RENAME TO usageDaily");
 
       // Verify getUsageStats preserves separate per-model buckets for local-no-key traffic
       const { getUsageStats } = await import("../../../src/lib/db/repos/usageRepo.js");

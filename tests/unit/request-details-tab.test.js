@@ -149,8 +149,8 @@ function getInputTokens(tokens) {
   return prompt < cache ? cache : prompt;
 }
 
-describe("backupDbLite — excludes requestDetails, keeps critical data", () => {
-  it("backup file omits requestDetails rows but keeps other tables", async () => {
+describe("backupDbLite — excludes requestDetails rows, keeps critical data", () => {
+  it("backup file keeps an empty requestDetails table and every other table's rows", async () => {
     const { backupDbLite } = await import("@/lib/db/backup.js");
     await saveDetail({ id: "bk-1", provider: "openai", model: "m", status: "ok", tokens: {}, request: {}, response: {} });
 
@@ -162,9 +162,9 @@ describe("backupDbLite — excludes requestDetails, keeps critical data", () => 
     const Database = (await import("better-sqlite3")).default;
     const bak = new Database(dest);
     try {
-      // requestDetails is fully excluded — table must not exist in the backup
-      const rdTable = bak.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='requestDetails'").get();
-      expect(rdTable).toBeUndefined();
+      // The table stays so a restored backup is schema-complete; its rows do not.
+      expect(adapter.get("SELECT COUNT(*) c FROM requestDetails").c).toBeGreaterThan(0);
+      expect(bak.prepare("SELECT COUNT(*) c FROM requestDetails").get().c).toBe(0);
       // Critical data preserved
       const st = bak.prepare("SELECT COUNT(*) c FROM settings").get();
       expect(st.c).toBeGreaterThanOrEqual(1);

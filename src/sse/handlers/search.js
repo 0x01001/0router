@@ -14,6 +14,7 @@ import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { handleComboChat, getComboModelsFromData } from "open-sse/services/combo.js";
 import { getKeyAccessContext, enforceKeyAccessProvider } from "../services/keyAccess.js";
+import { recordUserText } from "@/lib/auditPayload.js";
 
 /**
  * Handle web search request for the SSE/Next.js server.
@@ -25,6 +26,7 @@ export async function handleSearch(request) {
   let body;
   try {
     body = await request.json();
+    recordUserText(request, body);
   } catch {
     log.warn("SEARCH", "Invalid JSON body");
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");

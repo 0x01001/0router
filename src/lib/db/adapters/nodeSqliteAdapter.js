@@ -32,6 +32,8 @@ export async function createNodeSqliteAdapter(filePath) {
     return stmt;
   }
 
+  let inTransaction = false;
+
   // Periodic WAL checkpoint to keep -wal/-shm small
   const checkpointTimer = setInterval(() => {
     try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
@@ -62,16 +64,21 @@ export async function createNodeSqliteAdapter(filePath) {
     },
     exec(sql) { return db.exec(sql); },
     transaction(fn) {
-      // node:sqlite has no transaction wrapper. Use SAVEPOINT for nested support.
+      // node:sqlite has no transaction wrapper. Take the write lock up front: a transaction that
+      // reads first cannot wait for another writer. SAVEPOINT for nested support.
+      const outer = !inTransaction;
       const sp = `sp_${Math.random().toString(36).slice(2)}`;
-      db.exec(`SAVEPOINT ${sp}`);
+      db.exec(outer ? "BEGIN IMMEDIATE" : `SAVEPOINT ${sp}`);
+      inTransaction = true;
       try {
         const r = fn();
-        db.exec(`RELEASE ${sp}`);
+        db.exec(outer ? "COMMIT" : `RELEASE ${sp}`);
         return r;
       } catch (e) {
-        try { db.exec(`ROLLBACK TO ${sp}`); db.exec(`RELEASE ${sp}`); } catch {}
+        try { db.exec(outer ? "ROLLBACK" : `ROLLBACK TO ${sp}; RELEASE ${sp}`); } catch {}
         throw e;
+      } finally {
+        if (outer) inTransaction = false;
       }
     },
     checkpoint() { try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {} },
