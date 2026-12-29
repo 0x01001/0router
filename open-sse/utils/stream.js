@@ -3,12 +3,13 @@ import { FORMATS } from "../translator/formats.js";
 import { PROVIDERS } from "../config/providers.js";
 import { liftReasoningAliases } from "../translator/concerns/reasoning.js";
 import { trackPendingRequest, appendRequestLog } from "@/lib/usageDb.js";
-import { extractUsage, mergeUsage, hasValidUsage, estimateUsage, estimateInputTokens, estimateOutputTokens, logUsage, addBufferToUsage, filterUsageForFormat, COLORS } from "./usageTracking.js";
+import { extractUsage, mergeUsage, hasValidUsage, estimateUsage, logUsage, addBufferToUsage, filterUsageForFormat, COLORS } from "./usageTracking.js";
 import { parseSSELine, hasValuableContent, fixInvalidId, formatSSE, ensureStreamToolCallIds } from "./streamHelpers.js";
 import { restoreToolNames } from "./opencodeFingerprint.js";
 import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure } from "./responsesStreamHelpers.js";
 import { dbg, isDebugEnabled } from "./debugLog.js";
-import { isInRestrictedLogContext, formatSafeErrorForLog, bindRestrictedLogContext } from "./restrictedLogContext.js";
+import { estimateInputTokens, estimateOutputTokens } from "./usageTracking.js";
+import { getIngressContext, isInRestrictedLogContext, formatSafeErrorForLog, bindRestrictedLogContext, bindRestrictedMethods } from "./restrictedLogContext.js";
 
 import { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
 
@@ -59,9 +60,9 @@ export function createSSEStream(options = {}) {
     body = null,
     onStreamComplete = null,
     apiKey = null,
-    credentials = null,
-    isEnforceRestricted = false,
+    credentials = null
   } = options;
+  const { enforce: isEnforceRestricted, clientSignal } = getIngressContext();
 
   let buffer = "";
   let usage = null;
@@ -107,60 +108,49 @@ export function createSSEStream(options = {}) {
   // clients, the thinking accumulation below and usage accounting see the text.
   const liftAliases = mode === STREAM_MODE.PASSTHROUGH && !!PROVIDERS[provider]?.quirks?.reasoningAliasFields;
 
-  // Usage/logging tail, callable from transform(), flush(), or disconnect cancel():
-  // idempotent (runs at most once) with cleanup in try/finally.
+  // Usage/logging tail, callable from transform() as well as flush(): a client that
+  // closes right after the terminal event cancels the reader, and flush() never runs.
   const finalizeStream = (reason = "success") => {
+    if (completionFlushTimer) { clearTimeout(completionFlushTimer); completionFlushTimer = null; }
     if (finalized) return;
     finalized = true;
-    try {
-      const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
-      const isClientCancel = reason === "client_cancel";
-      const status = isClientCancel ? "client_cancel" : "success";
-      let finalUsage = isPassthrough ? usage : state?.usage;
 
-      if (isEnforceRestricted) {
-        // Never use estimateUsage() (which adds +2000 BUFFER_TOKENS) on restricted ingress.
-        // Independently estimate missing input/output tokens directly (including accepted
-        // 0-content HTTP 200 streams like content_filter so prompt tokens are always billed).
-        if (isClientCancel || !hasValidUsage(finalUsage)) {
-          const existingIn = finalUsage?.prompt_tokens ?? finalUsage?.input_tokens ?? 0;
-          const existingOut = finalUsage?.completion_tokens ?? finalUsage?.output_tokens ?? 0;
-          const estIn = existingIn > 0 ? existingIn : Math.max(1, estimateInputTokens(body));
-          const estOut = existingOut > 0 ? existingOut : estimateOutputTokens(totalContentLength);
-          finalUsage = {
-            ...(finalUsage && typeof finalUsage === "object" ? finalUsage : {}),
-            prompt_tokens: estIn,
-            completion_tokens: estOut,
-            total_tokens: estIn + estOut,
-            estimated: !(existingIn > 0 && existingOut > 0),
-          };
-          if (isPassthrough) usage = finalUsage;
-          else if (state) state.usage = finalUsage;
-        }
-      } else if (!hasValidUsage(finalUsage) && totalContentLength > 0) {
-        finalUsage = estimateUsage(body, totalContentLength, isPassthrough ? FORMATS.OPENAI : sourceFormat);
-        if (isPassthrough) usage = finalUsage; else state.usage = finalUsage;
-      }
+    const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
+    let finalUsage = isPassthrough ? usage : state?.usage;
 
-      if (hasValidUsage(finalUsage) || (isEnforceRestricted && isClientCancel && finalUsage)) {
-        logUsage(isPassthrough ? provider : (state?.provider || targetFormat), finalUsage, model, connectionId, apiKey);
-      } else {
-        appendRequestLog({ model, provider, connectionId, tokens: null, status: isClientCancel ? "499 CANCELLED" : "200 OK" }).catch(() => { });
-      }
+    // Restricted ingress bills what the stream really used: missing counts are estimated without
+    // estimateUsage()'s +2000 buffer, and a prompt that got no content back is still billed.
+    if (isEnforceRestricted && (reason === "client_cancel" || !hasValidUsage(finalUsage))) {
+      const knownIn = finalUsage?.prompt_tokens ?? finalUsage?.input_tokens ?? 0;
+      const knownOut = finalUsage?.completion_tokens ?? finalUsage?.output_tokens ?? 0;
+      const inTokens = knownIn > 0 ? knownIn : Math.max(1, estimateInputTokens(body));
+      const outTokens = knownOut > 0 ? knownOut : estimateOutputTokens(totalContentLength);
+      finalUsage = {
+        ...finalUsage,
+        prompt_tokens: inTokens,
+        completion_tokens: outTokens,
+        total_tokens: inTokens + outTokens,
+        estimated: !(knownIn > 0 && knownOut > 0),
+      };
+      if (isPassthrough) usage = finalUsage; else if (state) state.usage = finalUsage;
+    }
 
-      if (onStreamComplete) {
-        onStreamComplete(
-          { content: accumulatedContent, thinking: accumulatedThinking },
-          finalUsage,
-          ttftAt,
-          { status, reason }
-        );
-      }
-    } finally {
-      if (completionFlushTimer) {
-        clearTimeout(completionFlushTimer);
-        completionFlushTimer = null;
-      }
+    if (!hasValidUsage(finalUsage) && totalContentLength > 0) {
+      finalUsage = estimateUsage(body, totalContentLength, isPassthrough ? FORMATS.OPENAI : sourceFormat);
+      if (isPassthrough) usage = finalUsage; else state.usage = finalUsage;
+    }
+
+    if (hasValidUsage(finalUsage)) {
+      logUsage(isPassthrough ? provider : (state?.provider || targetFormat), finalUsage, model, connectionId, apiKey);
+    } else {
+      appendRequestLog({ model, provider, connectionId, tokens: null, status: "200 OK" }).catch(() => { });
+    }
+
+    if (onStreamComplete) {
+      onStreamComplete({
+        content: accumulatedContent,
+        thinking: accumulatedThinking
+      }, finalUsage, ttftAt, { status: reason, reason });
     }
   };
 
@@ -178,9 +168,8 @@ export function createSSEStream(options = {}) {
     finalizeStream();
   };
 
-  const forceRestrictedCtx = isEnforceRestricted || isInRestrictedLogContext();
-  const ts = new TransformStream({
-    transform: bindRestrictedLogContext(function transform(chunk, controller) {
+  const ts = new TransformStream(bindRestrictedMethods({
+    transform(chunk, controller) {
       if (!ttftAt) ttftAt = Date.now();
       const text = decoder.decode(chunk, { stream: true });
       buffer += text;
@@ -525,16 +514,16 @@ export function createSSEStream(options = {}) {
         // the connection open. Bound the wait so the client still gets a terminal event.
         if (targetFormat === FORMATS.OPENAI && sourceFormat === FORMATS.OPENAI_RESPONSES &&
             state?.completionPending && !state?.completedSent && !completionFlushTimer) {
-          completionFlushTimer = setTimeout(bindRestrictedLogContext(() => {
+          completionFlushTimer = setTimeout(() => {
             completionFlushTimer = null;
             if (state?.completedSent) return;
             try { flushPendingCompletion(controller); } catch { /* controller already closed */ }
-          }, forceRestrictedCtx), PENDING_COMPLETION_FLUSH_MS);
+          }, PENDING_COMPLETION_FLUSH_MS);
         }
       }
-    }, forceRestrictedCtx),
+    },
 
-    flush: bindRestrictedLogContext(function flush(controller) {
+    flush(controller) {
       const evtSummary = Object.entries(eventTypeCounts).map(([k, v]) => `${k}=${v}`).join(",") || "none";
       dbg("SSE", `flush | provider=${provider} | model=${model} | recvLines=${sseLineCount} | emitted=${sseEmittedCount} | events=[${evtSummary}]`);
       trackPendingRequest(model, provider, connectionId, false);
@@ -678,23 +667,25 @@ export function createSSEStream(options = {}) {
 
         finalizeStream();
       } catch (error) {
-        if (isInRestrictedLogContext()) {
-          console.log("Error in flush:", formatSafeErrorForLog(error, null, true));
-        } else {
-          console.log("Error in flush:", error);
-        }
+        console.log("Error in flush:", isInRestrictedLogContext() ? formatSafeErrorForLog(error, null, true) : error);
         finalizeStream();
       }
-    }, forceRestrictedCtx)
-  });
-  ts.finalizeOnDisconnect = bindRestrictedLogContext(
-    (reason = "client_cancel") => finalizeStream(reason),
-    forceRestrictedCtx
-  );
+    }
+  }));
+
+  // A client that leaves mid-stream is still billed, once: finalizeStream() runs a single time.
+  if (isEnforceRestricted) {
+    ts.finalizeOnDisconnect = bindRestrictedLogContext((reason) => {
+      if (reason === "combo_discard") finalized = true; // dropped by the combo, not by the client
+      else finalizeStream("client_cancel");
+    });
+    if (clientSignal?.aborted) ts.finalizeOnDisconnect();
+    else clientSignal?.addEventListener("abort", () => ts.finalizeOnDisconnect(), { once: true });
+  }
   return ts;
 }
 
-export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null, isEnforceRestricted = false) {
+export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null) {
   return createSSEStream({
     mode: STREAM_MODE.TRANSLATE,
     targetFormat,
@@ -708,12 +699,11 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
     body,
     onStreamComplete,
     apiKey,
-    credentials,
-    isEnforceRestricted,
+    credentials
   });
 }
 
-export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, isEnforceRestricted = false) {
+export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null) {
   return createSSEStream({
     mode: STREAM_MODE.PASSTHROUGH,
     provider,
@@ -723,7 +713,6 @@ export function createPassthroughStreamWithLogger(provider = null, reqLogger = n
     connectionId,
     body,
     onStreamComplete,
-    apiKey,
-    isEnforceRestricted,
+    apiKey
   });
 }

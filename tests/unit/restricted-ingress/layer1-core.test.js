@@ -8,7 +8,7 @@ import path from "node:path";
 
 const require = createRequire(import.meta.url);
 const core = require("../../../restricted-ingress-core.cjs");
-const customServerMod = require("../../../custom-server.js");
+require("../../../custom-server.js"); // wraps http.createServer for the live tests below
 
 function sendRawHttp(port, rawRequest) {
   return new Promise((resolve, reject) => {
@@ -207,7 +207,7 @@ describe("Phase 2 — Core CJS, Layer 1 (custom-server.js) & Boot Readiness", ()
         process.env.RESTRICTED_INGRESS_REQUIRE_RESTRICTED_KEY = "true";
 
         const { createApiKey, updateApiKey } = await import("../../../src/lib/db/repos/apiKeysRepo.js");
-        const { checkRestrictedIngressBootReadiness } = await import("../../../src/instrumentation.js");
+        const { checkRestrictedIngressBootReadiness } = await import("../../../src/lib/security/restrictedIngress/bootCheck.js");
 
         // 1. Create a disabled restricted key and an expired restricted key
         const kDisabled = await createApiKey("Disabled Restricted", "m1");
@@ -278,7 +278,7 @@ describe("Phase 2 — Core CJS, Layer 1 (custom-server.js) & Boot Readiness", ()
         DATA_DIR: tmpDataDir,
         RESTRICTED_INGRESS_TOKEN: "edge-secret-123",
       });
-      const state = customServerMod.classifyRestrictedIngressAtLayer1(req, cfg);
+      const state = core.classifyRestrictedIngressAtLayer1(req, cfg);
       expect(state.isRestricted).toBe(true);
       expect(state.hostMatched).toBe(true);
       expect(state.tokenMatched).toBe(true);

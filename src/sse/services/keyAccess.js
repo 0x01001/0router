@@ -40,6 +40,7 @@ import {
 import { errorResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import * as log from "../utils/logger.js";
+import { getIngressContext } from "open-sse/utils/restrictedLogContext.js";
 
 const lower = (s) => String(s).toLowerCase();
 // Codex "gpt-x-high" and "gpt-x(high)" are one target, so allow lists saved in either form keep matching.
@@ -150,6 +151,8 @@ export function createSyntheticKeyAccessContext(allowList, keyName = "restricted
  * (middleware / requireApiKey); this decides what an identified key may call.
  */
 export async function getKeyAccessContext(request) {
+  const { keyAccess: verified } = getIngressContext(); // set by authorizeIngress()
+  if (verified !== undefined) return verified;
   const apiKey = extractClientApiKey(request);
   if (!apiKey) return null;
   const record = await getApiKeyByKey(apiKey);

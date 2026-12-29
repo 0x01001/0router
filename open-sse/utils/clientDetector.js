@@ -1,3 +1,5 @@
+import { getIngressContext } from "./restrictedLogContext.js";
+
 /**
  * Detect CLI tool identity from request headers/body.
  * Used to determine if a request can be passed through losslessly.
@@ -18,6 +20,7 @@ const NATIVE_PAIRS = {
  * @param {object} body    - Parsed request body
  */
 export function detectClientTool(headers = {}, body = {}) {
+  if (getIngressContext().enforce) return null; // no client-tool detection or passthrough on restricted ingress
   const ua = (headers["user-agent"] || "").toLowerCase();
   const xApp = (headers["x-app"] || "").toLowerCase();
   const openaiIntent = (headers["openai-intent"] || "").toLowerCase();

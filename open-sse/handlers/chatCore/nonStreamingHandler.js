@@ -1,10 +1,10 @@
-import crypto from "node:crypto";
 import { FORMATS } from "../../translator/formats.js";
 import { needsTranslation } from "../../translator/index.js";
 import { openAICompletionToClaudeMessage } from "../../translator/concerns/claudeMessage.js";
 import { ollamaBodyToOpenAI } from "../../translator/response/ollama-to-openai.js";
 import { addBufferToUsage, filterUsageForFormat } from "../../utils/usageTracking.js";
 import { isClientAbortError } from "../../utils/abortUtils.js";
+import { getIngressContext, formatSafeErrorForLog } from "../../utils/restrictedLogContext.js";
 import { createErrorResult } from "../../utils/error.js";
 import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
@@ -16,7 +16,6 @@ import { callResult } from "@/lib/auditPayload.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
-import { isInRestrictedLogContext, formatSafeErrorForLog } from "../../utils/restrictedLogContext.js";
 
 /**
  * Convert an OpenAI Chat Completions non-streaming response body into the
@@ -238,29 +237,16 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
 /**
  * Handle non-streaming response from provider.
  */
-export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, reqTag, log, isRestrictedIngress = false, isEnforceRestricted = false, usageCommitter = null, requestId = null, onPersistError = null, trackPersistPromise = null, clientSignal = null }) {
+export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, reqTag, log }) {
   trackDone();
-  const restrictedLog = isRestrictedIngress || isEnforceRestricted || isInRestrictedLogContext();
   const contentType = providerResponse.headers.get("content-type") || "";
   let responseBody;
 
+  const { restricted: restrictedLog, enforce: isEnforceRestricted, clientSignal } = getIngressContext();
   const handleAbort = (err) => {
-    if (isEnforceRestricted && isClientAbortError(err, clientSignal)) {
-      recordStage2ClientCancelUsage({
-        provider,
-        model,
-        body,
-        connectionId,
-        apiKey,
-        endpoint: clientRawRequest?.endpoint,
-        requestId,
-        usageCommitter,
-        onPersistError,
-        trackPersistPromise,
-      });
-      return createErrorResult(499, "Request aborted");
-    }
-    return null;
+    if (!isEnforceRestricted || !isClientAbortError(err, clientSignal)) return null;
+    recordStage2ClientCancelUsage({ provider, model, body, connectionId, apiKey, endpoint: clientRawRequest?.endpoint });
+    return createErrorResult(499, "Request aborted");
   };
 
   if (contentType.includes("text/event-stream")) {
@@ -313,7 +299,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     Promise.resolve()
       .then(onRequestSuccess)
       .catch(err => {
-        console.error("[ChatCore] onRequestSuccess failed:", isInRestrictedLogContext() ? formatSafeErrorForLog(err, null, true) : (err?.message || err));
+        console.error("[ChatCore] onRequestSuccess failed:", restrictedLog ? formatSafeErrorForLog(err, null, true) : (err?.message || err));
       });
   }
 
@@ -355,24 +341,9 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     if (typeof responseBody?.output_text === "string") return responseBody.output_text;
     return "";
   })();
-  const usage = ensureEnforceUsageFallback(extractUsageFromResponse(responseBody), body, outputTextForFallback, isEnforceRestricted);
+  const usage = ensureEnforceUsageFallback(extractUsageFromResponse(responseBody), body, outputTextForFallback);
   appendLog({ tokens: usage, status: "200 OK" });
-  const persistP = saveUsageStats({
-    provider,
-    model,
-    tokens: usage,
-    connectionId,
-    apiKey,
-    endpoint: clientRawRequest?.endpoint,
-    silent: true,
-    status: "success",
-    requestId,
-    usageCallId: isEnforceRestricted ? crypto.randomUUID() : null,
-    isEnforceRestricted,
-    usageCommitter,
-    onPersistError,
-  });
-  trackPersistPromise?.(persistP);
+  saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
   const translatedResponse = needsTranslation(targetFormat, sourceFormat)

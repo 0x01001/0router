@@ -1,6 +1,6 @@
-import crypto from "node:crypto";
 import { convertResponsesStreamToJson } from "../../transformer/streamToJsonConverter.js";
 import { isClientAbortError } from "../../utils/abortUtils.js";
+import { getIngressContext, formatSafeErrorForLog } from "../../utils/restrictedLogContext.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
@@ -11,7 +11,6 @@ import { PROVIDERS } from "../../config/providers.js";
 import { buildRequestDetail, extractRequestConfig, ensureEnforceUsageFallback, saveUsageStats, formatDoneLine, recordStage2ClientCancelUsage } from "./requestDetail.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
-import { isInRestrictedLogContext, formatSafeErrorForLog } from "../../utils/restrictedLogContext.js";
 
 // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
 const isResponsesProvider = (p) => PROVIDERS[p]?.format === FORMATS.OPENAI_RESPONSES;
@@ -191,17 +190,23 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel) {
  * Handle case: provider forced streaming but client wants JSON.
  * Supports both Codex/Responses API SSE and standard Chat Completions SSE.
  */
-export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, appendLog, reqTag, log, isRestrictedIngress = false, isEnforceRestricted = false, usageCommitter = null, requestId = null, onPersistError = null, trackPersistPromise = null, clientSignal = null }) {
+export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, appendLog, reqTag, log }) {
   const contentType = providerResponse.headers.get("content-type") || "";
   const isSSE = contentType.includes("text/event-stream") || (contentType === "" && isResponsesProvider(provider));
   if (!isSSE) return null; // not handled here
 
   trackDone();
-  const restrictedLog = isRestrictedIngress || isEnforceRestricted || isInRestrictedLogContext();
 
   const ctx = {
     provider, model, connectionId,
     request: extractRequestConfig(body, stream)
+  };
+
+  const { restricted: restrictedLog, enforce: isEnforceRestricted, clientSignal } = getIngressContext();
+  const handleAbort = (err) => {
+    if (!isEnforceRestricted || !isClientAbortError(err, clientSignal)) return null;
+    recordStage2ClientCancelUsage({ provider, model, body, connectionId, apiKey, endpoint: clientRawRequest?.endpoint });
+    return createErrorResult(499, "Request aborted");
   };
 
   // Codex/Responses API SSE path
@@ -224,24 +229,9 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
             .map((c) => (typeof c?.text === "string" ? c.text : ""))
             .join("") || textContent
         : textContent;
-      const usage = ensureEnforceUsageFallback(jsonResponse.usage || {}, body, responsesFallbackText, isEnforceRestricted);
+      const usage = ensureEnforceUsageFallback(jsonResponse.usage || {}, body, responsesFallbackText);
       appendLog({ tokens: usage, status: "200 OK" });
-      const persistP = saveUsageStats({
-        provider,
-        model,
-        tokens: usage,
-        connectionId,
-        apiKey,
-        endpoint: clientRawRequest?.endpoint,
-        silent: true,
-        status: "success",
-        requestId,
-        usageCallId: isEnforceRestricted ? crypto.randomUUID() : null,
-        isEnforceRestricted,
-        usageCommitter,
-        onPersistError,
-      });
-      trackPersistPromise?.(persistP);
+      saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
       if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
       // Same cache-inclusive total for the recorded detail, so the DB and the
@@ -323,21 +313,8 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
 
       return { success: true, response: new Response(JSON.stringify(restoreToolNames(finalResp, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
     } catch (err) {
-      if (isEnforceRestricted && isClientAbortError(err, clientSignal)) {
-        recordStage2ClientCancelUsage({
-          provider,
-          model,
-          body,
-          connectionId,
-          apiKey,
-          endpoint: clientRawRequest?.endpoint,
-          requestId,
-          usageCommitter,
-          onPersistError,
-          trackPersistPromise,
-        });
-        return createErrorResult(499, "Request aborted");
-      }
+      const abortRes = handleAbort(err);
+      if (abortRes) return abortRes;
       console.error("[ChatCore] Responses API SSE→JSON failed:", restrictedLog ? formatSafeErrorForLog(err, null, true) : err);
       if (err instanceof ResponsesJsonIdleTimeoutError) {
         appendLog({ status: `FAILED ${HTTP_STATUS.GATEWAY_TIMEOUT}` });
@@ -375,24 +352,9 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
       typeof parsed.choices?.[0]?.message?.content === "string" ? parsed.choices[0].message.content : "",
       typeof parsed.choices?.[0]?.message?.reasoning_content === "string" ? parsed.choices[0].message.reasoning_content : "",
     ].join("");
-    const usage = ensureEnforceUsageFallback(parsed.usage || {}, body, fallbackOutText, isEnforceRestricted);
+    const usage = ensureEnforceUsageFallback(parsed.usage || {}, body, fallbackOutText);
     appendLog({ tokens: usage, status: "200 OK" });
-    const persistP = saveUsageStats({
-      provider,
-      model,
-      tokens: usage,
-      connectionId,
-      apiKey,
-      endpoint: clientRawRequest?.endpoint,
-      silent: true,
-      status: "success",
-      requestId,
-      usageCallId: isEnforceRestricted ? crypto.randomUUID() : null,
-      isEnforceRestricted,
-      usageCommitter,
-      onPersistError,
-    });
-    trackPersistPromise?.(persistP);
+    saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
     const totalLatency = Date.now() - requestStartTime;
@@ -439,21 +401,8 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
 
     return { success: true, response: new Response(JSON.stringify(restoreToolNames(finalBody, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
   } catch (err) {
-    if (isEnforceRestricted && isClientAbortError(err, clientSignal)) {
-      recordStage2ClientCancelUsage({
-        provider,
-        model,
-        body,
-        connectionId,
-        apiKey,
-        endpoint: clientRawRequest?.endpoint,
-        requestId,
-        usageCommitter,
-        onPersistError,
-        trackPersistPromise,
-      });
-      return createErrorResult(499, "Request aborted");
-    }
+    const abortRes = handleAbort(err);
+    if (abortRes) return abortRes;
     console.error("[ChatCore] Chat Completions SSE→JSON failed:", restrictedLog ? formatSafeErrorForLog(err, null, true) : err);
     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Failed to convert streaming response to JSON");
   }

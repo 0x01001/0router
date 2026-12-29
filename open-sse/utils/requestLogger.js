@@ -1,10 +1,10 @@
-import { isInRestrictedLogContext } from "./restrictedLogContext.js";
-
 // Check if running in Node.js environment (has fs module)
 const isNode = typeof process !== "undefined" && process.versions?.node && typeof window === "undefined";
 
 // Check if logging is enabled via environment variable (default: false)
 const LOGGING_ENABLED = typeof process !== "undefined" && process.env?.ENABLE_REQUEST_LOGS === 'true';
+
+import { isInRestrictedLogContext } from "./restrictedLogContext.js";
 
 let fs = null;
 let path = null;

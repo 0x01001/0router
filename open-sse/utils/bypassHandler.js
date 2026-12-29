@@ -1,3 +1,4 @@
+import { getIngressContext } from "./restrictedLogContext.js";
 import { detectFormat } from "../services/provider.js";
 import { translateResponse, initState } from "../translator/index.js";
 import { FORMATS } from "../translator/formats.js";
@@ -9,6 +10,7 @@ import { formatSSE } from "./stream.js";
  * Only works for Claude CLI requests
  */
 export function handleBypassRequest(body, model, userAgent = "", ccFilterNaming = false) {
+  if (getIngressContext().enforce) return null; // restricted ingress never gets a canned answer
   if (!userAgent.includes("claude-cli")) return null;
   if (!body.messages?.length) return null;
 

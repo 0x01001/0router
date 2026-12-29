@@ -1,6 +1,7 @@
 // Pre-fetch remote image URLs into base64 BEFORE translation, for target
 // formats whose upstream providers cannot fetch remote URLs themselves
 // (they require inline base64). Runs on the source-format body.
+import { getIngressContext } from "../../utils/restrictedLogContext.js";
 import { FORMATS } from "../formats.js";
 import { fetchImageAsBase64, parseDataUri } from "./image.js";
 
@@ -78,6 +79,7 @@ function collectImageRefs(body, sourceFormat) {
  * @returns {Promise<number>} count of images converted
  */
 export async function prefetchRemoteImages(body, sourceFormat, targetFormat, options = {}) {
+  if (getIngressContext().skipRemoteImagePrefetch) return 0; // restricted ingress: fetching client URLs is an SSRF risk
   if (!body || !TARGETS_NEED_BASE64.has(targetFormat)) return 0;
   const refs = collectImageRefs(body, sourceFormat);
   if (!refs.length) return 0;

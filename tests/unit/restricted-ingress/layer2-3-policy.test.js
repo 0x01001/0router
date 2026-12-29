@@ -271,7 +271,8 @@ describe("Phase 3 — Layer 2 (proxy.js/dashboardGuard.js) & Layer 3A Policy Gua
       vi.resetModules();
 
       const { createApiKey, updateApiKey } = await import("../../../src/lib/db/repos/apiKeysRepo.js");
-      const { default: proxy, config: proxyConfig, __resetProxyTestState } = await import("../../../src/proxy.js");
+      const { default: proxy, config: proxyConfig } = await import("../../../src/proxy.js");
+      const { __resetProxyTestState } = await import("../../../src/lib/security/restrictedIngress/proxyGuard.js");
       __resetProxyTestState();
 
       expect(proxyConfig.matcher).toEqual(["/:path*"]);
@@ -600,6 +601,7 @@ describe("Phase 3 — Layer 2 (proxy.js/dashboardGuard.js) & Layer 3A Policy Gua
 
       try {
         const { handleChatCore } = await import("open-sse/handlers/chatCore.js");
+        const { runWithIngressContext } = await import("open-sse/utils/restrictedLogContext.js");
         const { sanitizeRestrictedClientHeaders } = await import("../../../src/lib/security/restrictedIngress/index.js");
 
         // Header sanitization keeps X-9Router-Token-Saver and drops x-9r-* + CLI headers
@@ -630,7 +632,7 @@ describe("Phase 3 — Layer 2 (proxy.js/dashboardGuard.js) & Layer 3A Policy Gua
         expect(cleanEnforce["content-type"]).toBe("application/json");
 
         const creds = { apiKey: "sk-upstream", providerSpecificData: { baseUrl: mockBaseUrl } };
-        const res = await handleChatCore({
+        const res = await runWithIngressContext({ restricted: true, enforce: true, skipRemoteImagePrefetch: true }, () => handleChatCore({
           body: {
             model: "openai-compatible-chat-mock/gpt-4o-mini",
             stream: false,
@@ -658,12 +660,9 @@ describe("Phase 3 — Layer 2 (proxy.js/dashboardGuard.js) & Layer 3A Policy Gua
             },
           },
           userAgent: "",
-          isRestrictedIngress: true,
-          isEnforceRestricted: true,
-          skipRemoteImagePrefetch: true,
           providerThinking: { mode: "on" },
           sourceFormatOverride: "openai",
-        });
+        }));
 
         expect(res.success).toBe(true);
         expect(ssrfHits).toEqual([]);

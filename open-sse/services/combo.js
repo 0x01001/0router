@@ -9,7 +9,7 @@ import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { parseModel } from "./model.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
 import { peekStreamForContent, reconstructStream, isNoRetryFinish } from "./emptyFailover.js";
-import { isInRestrictedLogContext, formatSafeErrorForLog } from "../utils/restrictedLogContext.js";
+import { getIngressContext, openComboIngress, runWithIngressContext, isInRestrictedLogContext, formatSafeErrorForLog } from "../utils/restrictedLogContext.js";
 import { abortableSleep, isClientAbortError, FUSION_PANEL_CANCELLED } from "../utils/abortUtils.js";
 
 function abortedResponse() {
@@ -28,19 +28,17 @@ import {
 // Peek a 2xx combo response for real content. Returns null for non-SSE responses (leave
 // them untouched). For SSE, returns { outcome: "content"|"empty", finishReason, response }
 // where `response` is a faithful replay of the original stream (head buffer + live reader).
-async function peekComboResponse(result, log, clientSignal = null) {
+async function peekComboResponse(result, log) {
   const ct = (result.headers.get("content-type") || "").toLowerCase();
   if (!result.body || !ct.includes("text/event-stream")) return null;
-  const peeked = await peekStreamForContent(result.body, { signal: clientSignal });
-  if (peeked.aborted) {
-    return { outcome: "aborted", aborted: true, finishReason: peeked.finishReason, timedOut: false, response: null };
-  }
+  const peeked = await peekStreamForContent(result.body, { signal: getIngressContext().clientSignal });
+  if (peeked.aborted) return { outcome: "aborted" };
   const response = new Response(reconstructStream(peeked.head, peeked.reader, peeked.pendingRead), {
     status: result.status,
     statusText: result.statusText,
     headers: result.headers,
   });
-  return { outcome: peeked.outcome, aborted: false, finishReason: peeked.finishReason, timedOut: peeked.timedOut, response };
+  return { outcome: peeked.outcome, finishReason: peeked.finishReason, timedOut: peeked.timedOut, response };
 }
 
 // Hard capabilities = input modalities; missing one drops request data (e.g. image
@@ -140,6 +138,7 @@ function trailingUserItems(arr) {
 // Returns a Set of: "vision" | "pdf" | "search".
 export function detectRequiredCapabilities(body) {
   const required = new Set();
+  if (getIngressContext().enforce) return required; // restricted ingress keeps the combo's own order
   if (!body || typeof body !== "object") return required;
 
   const addByMime = (mime) => {
@@ -378,9 +377,14 @@ export async function handleComboChat({
   sessionSticky = true,
   confidenceThreshold = 0.8,
   resolveSmartChoice = null,
-  clientSignal = null,
-  usageCommitter = null,
 }) {
+  const { enforce, clientSignal, usageCommitter } = openComboIngress();
+  if (enforce && comboStrategy === "smart") comboStrategy = "fallback"; // the router would send the prompt to one more model
+  // Each candidate records usage in its own committer, so a discarded one is never billed.
+  let candCommitter = null;
+  const runCandidate = handleSingleModel;
+  handleSingleModel = (...args) => runWithIngressContext({ usageCommitter: candCommitter }, () => runCandidate(...args));
+
   let rotatedModels = models;
   let activeStickyModel = null;
 
@@ -484,25 +488,24 @@ export async function handleComboChat({
   let requestScopedResult = null;
 
   for (let i = 0; i < rotatedModels.length; i++) {
-    if (clientSignal?.aborted) {
-      log.info("COMBO", "Client aborted — stopping combo fallback");
-      await usageCommitter?.commitOnClientCancel?.();
-      return abortedResponse();
-    }
     const modelStr = rotatedModels[i];
     log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
-    const candCommitter = usageCommitter ? usageCommitter.createChild() : null;
 
+    candCommitter?.discard(); // the previous candidate failed
+    if (clientSignal?.aborted) {
+      log.info("COMBO", "Client aborted — stopping combo fallback");
+      await usageCommitter?.commitOnClientCancel();
+      return abortedResponse();
+    }
+    candCommitter = usageCommitter ? usageCommitter.createChild() : null;
     try {
-      const result = candCommitter
-        ? await handleSingleModel(body, modelStr, candCommitter)
-        : await handleSingleModel(body, modelStr);
+      const result = await handleSingleModel(body, modelStr);
+      
       if (clientSignal?.aborted || result?.status === 499) {
         log.info("COMBO", `Client aborted during ${modelStr} — stopping combo fallback`);
-        await (candCommitter ? candCommitter.commitOnClientCancel() : usageCommitter?.commitOnClientCancel?.());
+        await candCommitter?.commitOnClientCancel();
         return abortedResponse();
       }
-      
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
       // otherwise be delivered as a successful empty answer with no failover.
@@ -510,10 +513,10 @@ export async function handleComboChat({
       if (result.ok) {
         let peeked = null;
         try {
-          peeked = await peekComboResponse(result, log, clientSignal);
+          peeked = await peekComboResponse(result, log);
         } catch (peekErr) {
           if (isClientAbortError(peekErr, clientSignal)) {
-            await (candCommitter ? candCommitter.commitOnClientCancel() : usageCommitter?.commitOnClientCancel?.());
+            await candCommitter?.commitOnClientCancel();
             return abortedResponse();
           }
           // peekStreamForContent is written not to throw; if reconstruction/Response
@@ -528,9 +531,9 @@ export async function handleComboChat({
           });
         }
 
-        if (peeked?.aborted) {
+        if (peeked?.outcome === "aborted") {
           log.info("COMBO", `Client aborted while peeking ${modelStr}`);
-          await (candCommitter ? candCommitter.commitOnClientCancel() : usageCommitter?.commitOnClientCancel?.());
+          await candCommitter?.commitOnClientCancel();
           return abortedResponse();
         }
 
@@ -548,7 +551,6 @@ export async function handleComboChat({
                   if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
                     clearStickyComboSession(comboName, sessionId);
                   }
-                  candCommitter?.discard();
                   lastError = "Zero usable content";
                   lastStatus = 200;
                   continue;
@@ -588,9 +590,8 @@ export async function handleComboChat({
         if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
           clearStickyComboSession(comboName, sessionId);
         }
-        // Discard BEFORE cancelling stream so any late finalizeOnDisconnect records 0 DB rows
-        candCommitter?.discard();
-        // Drain/close the discarded stream in the background so its usage logging still runs (localhost).
+        // Drain/close the discarded stream in the background so its usage logging still runs.
+        candCommitter?.discard(); // first: nothing the cancel below triggers may be billed
         peeked.response.body?.cancel?.("combo_discard").catch(() => {});
         lastError = `empty generation (${reasonLabel})`;
         if (!lastStatus) lastStatus = 502;
@@ -668,7 +669,7 @@ export async function handleComboChat({
           await abortableSleep(cooldownMs, clientSignal);
         } catch (sleepErr) {
           if (isClientAbortError(sleepErr, clientSignal)) {
-            await usageCommitter?.commitOnClientCancel?.();
+            await usageCommitter?.commitOnClientCancel();
             return abortedResponse();
           }
           throw sleepErr;
@@ -682,27 +683,26 @@ export async function handleComboChat({
     } catch (error) {
       if (isClientAbortError(error, clientSignal)) {
         log.info("COMBO", `Client aborted on ${modelStr} — stopping combo fallback`);
-        await (candCommitter ? candCommitter.commitOnClientCancel() : usageCommitter?.commitOnClientCancel?.());
+        await candCommitter?.commitOnClientCancel();
         return abortedResponse();
       }
-      candCommitter?.discard();
       // Catch unexpected exceptions to ensure fallback continues
       if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
         clearStickyComboSession(comboName, sessionId);
       }
-      lastError = isInRestrictedLogContext() ? formatSafeErrorForLog(error, 500, true) : (error.message || String(error));
+      lastError = error.message || String(error);
       if (!lastStatus) lastStatus = 500;
-      log.warn("COMBO", `Model ${modelStr} threw error, trying next`, { error: lastError });
+      log.warn("COMBO", `Model ${modelStr} threw error, trying next`, { error: isInRestrictedLogContext() ? formatSafeErrorForLog(error, 500, true) : lastError });
     }
   }
+
+  usageCommitter?.discard(); // no candidate was accepted: nothing to bill
 
   // At least one member rejected the request itself. Hand back that member's own
   // response — status and body — rather than the synthesized envelope below: the
   // synthesized one reaches the client as a 200 carrying an error object, which
   // reads as an empty success, and it buries the member that named the real cause.
   // This is also what the caller saw before combos advanced on these errors.
-  usageCommitter?.discard();
-
   if (requestScopedResult) {
     log.warn("COMBO", `No model served the request; returning the first request-scoped failure (${requestScopedResult.status})`);
     return requestScopedResult;
@@ -900,7 +900,32 @@ function collectPanel(calls, { minPanel, stragglerGraceMs, panelHardTimeoutMs, p
   });
 }
 
-export async function handleFusionChat({ body, models, handleSingleModel, log, comboName, judgeModel, tuning, clientSignal = null, usageCommitter = null }) {
+/**
+ * Handle a fusion combo: fan the prompt out to every panel model in parallel,
+ * then a judge model synthesizes one final answer from all panel responses.
+ *
+ * Panel calls are forced non-streaming with tools stripped (the judge needs
+ * complete prose to synthesize). The judge call keeps the client's original
+ * stream flag + tools, so streaming and downstream tool use still work.
+ *
+ * Speed: quorum-grace collection caps the straggler penalty. Quality: the judge
+ * runs the consensus/contradiction/blind-spot analysis before writing.
+ *
+ * Degrades gracefully: 0 panel answers -> 503, exactly 1 -> return it directly.
+ *
+ * @param {Object} options
+ * @param {Object} options.body - Request body (client format)
+ * @param {string[]} options.models - Panel model strings
+ * @param {Function} options.handleSingleModel - (body, modelStr) => Promise<Response>
+ * @param {Object} options.log - Logger
+ * @param {string} [options.comboName] - Combo name (logging)
+ * @param {string} [options.judgeModel] - Judge model; falls back to panel[0]
+ * @param {Object} [options.tuning] - Override FUSION_DEFAULTS (minPanel, grace, timeout)
+ * @returns {Promise<Response>}
+ */
+export async function handleFusionChat({ body, models, handleSingleModel, log, comboName, judgeModel, tuning }) {
+  const { clientSignal, usageCommitter } = openComboIngress();
+  const cancelled = async () => { await usageCommitter?.commitOnClientCancel(); return abortedResponse(); };
   const panel = Array.isArray(models) ? models.filter(Boolean) : [];
   if (panel.length === 0) {
     usageCommitter?.discard();
@@ -910,40 +935,33 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
     );
   }
 
-  if (clientSignal?.aborted) {
-    await usageCommitter?.commitOnClientCancel?.();
-    return abortedResponse();
-  }
+  if (clientSignal?.aborted) return cancelled();
 
-  // Edge case 1: single-model fusion delegates usageCommitter directly like a single candidate.
-  if (panel.length === 1) {
-    const singleCommitter = usageCommitter ? usageCommitter.createChild() : null;
-    const singleRes = (clientSignal || singleCommitter)
-      ? await handleSingleModel(body, panel[0], undefined, clientSignal, singleCommitter)
-      : await handleSingleModel(body, panel[0]);
-    if (clientSignal?.aborted || singleRes?.status === 499) {
-      await (singleCommitter ? singleCommitter.commitOnClientCancel() : usageCommitter?.commitOnClientCancel?.());
+  // Runs the model that answers the client, then settles the whole fusion's usage with it.
+  const answerWith = async (reqBody, model) => {
+    const committer = usageCommitter ? usageCommitter.createChild() : null;
+    const res = await runWithIngressContext({ usageCommitter: committer }, () => handleSingleModel(reqBody, model));
+    if (clientSignal?.aborted || res?.status === 499) {
+      await committer?.commitOnClientCancel();
       return abortedResponse();
     }
-    if (singleRes?.ok) {
-      const ct = (singleRes.headers?.get?.("content-type") || "").toLowerCase();
-      if (ct.includes("application/json")) {
-        try {
-          const parsed = await singleRes.clone().json();
-          if (isZeroContentResponse(parsed)) {
-            singleCommitter?.discard();
-            usageCommitter?.discard();
-            return singleRes;
-          }
-        } catch {}
-      }
-      if (singleCommitter) await singleCommitter.accept();
-      if (usageCommitter?.isRoot) await usageCommitter.accept();
-      return singleRes;
+    let accepted = Boolean(res?.ok);
+    if (accepted && committer && panel.length === 1 && (res.headers?.get?.("content-type") || "").toLowerCase().includes("application/json")) {
+      accepted = !isZeroContentResponse(await res.clone().json().catch(() => null));
     }
-    singleCommitter?.discard();
-    usageCommitter?.discard();
-    return singleRes;
+    if (accepted) {
+      await committer?.accept();
+      if (usageCommitter?.isRoot) await usageCommitter.accept();
+    } else {
+      committer?.discard();
+      usageCommitter?.discard();
+    }
+    return res;
+  };
+
+  // A single-model fusion has nothing to fuse — just answer directly.
+  if (panel.length === 1) {
+    return answerWith(body, panel[0]);
   }
 
   const cfg = { ...FUSION_DEFAULTS, ...(tuning || {}) };
@@ -953,6 +971,9 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
 
   // 1. Fan out to the panel in parallel: non-streaming, tools stripped (we want prose).
   const { tools, tool_choice, stream_options, ...rest } = body;
+  // Fusion runs panel models non-streaming; drop stream_options too, or providers
+  // like DeepSeek reject it with "stream_options should be set along with stream = true".
+  // See issue #3024.
   const panelBody = { ...rest, stream: false };
 
   // Flatten tool turns to prose so panel models keep context without emitting tool_calls.
@@ -966,7 +987,10 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
   const panelControllers = panel.map(() => new AbortController());
   const panelCommitters = panel.map(() => (usageCommitter ? usageCommitter.createChild() : null));
   const calls = panel.map((m, idx) =>
-    withTimeout(handleSingleModel(panelBody, m, true, panelControllers[idx].signal, panelCommitters[idx]), cfg.panelHardTimeoutMs)
+    withTimeout(runWithIngressContext(
+      { clientSignal: panelControllers[idx].signal, usageCommitter: panelCommitters[idx] },
+      () => handleSingleModel(panelBody, m, true)
+    ), cfg.panelHardTimeoutMs)
   );
   const { out: settled, clientAborted } = await collectPanel(calls, { ...cfg, minPanel, panelControllers, clientSignal });
   log.info("FUSION", `fan-out collected in ${Date.now() - t0}ms`);
@@ -987,8 +1011,7 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
         await panelCommitters[i].commitOnClientCancel();
       }
     }
-    await usageCommitter?.commitOnClientCancel?.();
-    return abortedResponse();
+    return cancelled();
   }
 
   // 2. Collect successful answers.
@@ -1020,11 +1043,10 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
 
   if (clientSignal?.aborted) {
     log.info("FUSION", "Client aborted before judge — skipping judge");
-    await usageCommitter?.commitOnClientCancel?.();
-    return abortedResponse();
+    return cancelled();
   }
 
-  // 3. Edge case 2: 0 panel answers -> 503 + explicitly discard all pending entries (0 DB rows).
+  // 3. Degrade gracefully when the panel is too thin to fuse.
   if (answers.length === 0) {
     log.warn("FUSION", "All panel models failed");
     usageCommitter?.discard();
@@ -1035,43 +1057,13 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
   }
   if (answers.length === 1) {
     log.info("FUSION", `Only ${answers[0].model} succeeded — answering directly (no fusion)`);
-    const finalCommitter = usageCommitter ? usageCommitter.createChild() : null;
-    const singleRes = (clientSignal || finalCommitter)
-      ? await handleSingleModel(body, answers[0].model, undefined, clientSignal, finalCommitter)
-      : await handleSingleModel(body, answers[0].model);
-    if (clientSignal?.aborted || singleRes?.status === 499) {
-      await (finalCommitter ? finalCommitter.commitOnClientCancel() : usageCommitter?.commitOnClientCancel?.());
-      return abortedResponse();
-    }
-    if (singleRes?.ok) {
-      if (finalCommitter) await finalCommitter.accept();
-      if (usageCommitter?.isRoot) await usageCommitter.accept();
-      return singleRes;
-    }
-    finalCommitter?.discard();
-    usageCommitter?.discard();
-    return singleRes;
+    return answerWith(body, answers[0].model);
   }
 
   // 4. Judge analyzes + writes one final answer (streams to client if requested).
   const judgeBody = appendUserTurn(body, buildJudgePrompt(answers));
   log.info("FUSION", `Judging ${answers.length} answers with ${judge}`);
-  const judgeCommitter = usageCommitter ? usageCommitter.createChild() : null;
-  const judgeRes = (clientSignal || judgeCommitter)
-    ? await handleSingleModel(judgeBody, judge, undefined, clientSignal, judgeCommitter)
-    : await handleSingleModel(judgeBody, judge);
-  if (clientSignal?.aborted || judgeRes?.status === 499) {
-    await (judgeCommitter ? judgeCommitter.commitOnClientCancel() : usageCommitter?.commitOnClientCancel?.());
-    return abortedResponse();
-  }
-  if (judgeRes?.ok) {
-    if (judgeCommitter) await judgeCommitter.accept();
-    if (usageCommitter?.isRoot) await usageCommitter.accept();
-    return judgeRes;
-  }
-  judgeCommitter?.discard();
-  usageCommitter?.discard();
-  return judgeRes;
+  return answerWith(judgeBody, judge);
 }
 
 export {

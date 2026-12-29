@@ -10,7 +10,7 @@ import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravit
 import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
 import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
 import * as log from "../utils/logger.js";
-import { isInRestrictedLogContext } from "open-sse/utils/restrictedLogContext.js";
+import { getIngressContext, isInRestrictedLogContext } from "open-sse/utils/restrictedLogContext.js";
 
 // Quota providers whose reported reset time is trusted instead of the 30-minute cap.
 const UNCAPPED_RESET_PROVIDERS = new Set(["antigravity", "codex", "claude"]);
@@ -516,6 +516,9 @@ export async function releaseRateLimitFromUsage(connectionId, usage, readStarted
  * Extract API key from request headers
  */
 export function extractApiKey(request) {
+  const { apiKey: verified } = getIngressContext(); // the key authorizeIngress() checked
+  if (verified) return verified;
+
   // Check Authorization header first
   const authHeader = request.headers.get("Authorization");
   if (authHeader?.startsWith("Bearer ")) {

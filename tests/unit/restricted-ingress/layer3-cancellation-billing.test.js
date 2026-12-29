@@ -14,6 +14,11 @@ import { CommandCodeExecutor } from "open-sse/executors/commandcode.js";
 import { CodexExecutor } from "open-sse/executors/codex.js";
 import { KiroExecutor } from "open-sse/executors/kiro.js";
 import { handleEmbeddingsCore } from "open-sse/handlers/embeddingsCore.js";
+import { getIngressContext, runWithIngressContext } from "open-sse/utils/restrictedLogContext.js";
+
+// What withIngress() sets up for a request on enforce ingress.
+const inEnforce = (ctx, fn) =>
+  runWithIngressContext({ restricted: true, enforce: true, skipRemoteImagePrefetch: true, ...ctx }, fn);
 
 const silentLog = {
   debug: () => {},
@@ -59,13 +64,13 @@ describe("Phase 5A — Unified Cancellation, abortableSleep & FUSION_PANEL_CANCE
     expect(Date.now() - t0).toBeLessThan(300);
   });
 
-  it("drops 500ms abort delay in streamHandler when immediateAbort=true (enforce) while preserving it for localhost", async () => {
-    const enforceCtrl = createStreamController({ log: silentLog, provider: "openai", model: "gpt-4o", immediateAbort: true });
+  it("drops 500ms abort delay in streamHandler on enforce ingress while preserving it for localhost", async () => {
+    const enforceCtrl = inEnforce({}, () => createStreamController({ log: silentLog, provider: "openai", model: "gpt-4o" }));
     expect(enforceCtrl.signal.aborted).toBe(false);
     enforceCtrl.handleDisconnect("client_cancel");
     expect(enforceCtrl.signal.aborted).toBe(true);
 
-    const localCtrl = createStreamController({ log: silentLog, provider: "openai", model: "gpt-4o", immediateAbort: false });
+    const localCtrl = createStreamController({ log: silentLog, provider: "openai", model: "gpt-4o" });
     localCtrl.handleDisconnect("client_closed");
     expect(localCtrl.signal.aborted).toBe(false); // delayed 500ms for localhost
     localCtrl.abort(); // clean up
@@ -198,7 +203,7 @@ describe("Phase 5A — Unified Cancellation, abortableSleep & FUSION_PANEL_CANCE
     let calls = 0;
     const t0 = Date.now();
 
-    const res = await handleComboChat({
+    const res = await runWithIngressContext({ clientSignal: ctrl.signal }, () => handleComboChat({
       body: { model: "c1", messages: [{ role: "user", content: "hi" }] },
       models: ["claude/claude-sonnet-4", "openai/m2"],
       handleSingleModel: async () => {
@@ -214,8 +219,7 @@ describe("Phase 5A — Unified Cancellation, abortableSleep & FUSION_PANEL_CANCE
       comboName: "c1",
       comboStrategy: "fallback",
       autoSwitch: false,
-      clientSignal: ctrl.signal,
-    });
+    }));
 
     expect(res.status).toBe(499);
     expect(calls).toBe(1); // NEVER tried m2 after abort!
@@ -234,7 +238,8 @@ describe("Phase 5A — Unified Cancellation, abortableSleep & FUSION_PANEL_CANCE
       tuning: { minPanel: 2, stragglerGraceMs: 30, panelHardTimeoutMs: 5000 },
       log: silentLog,
       comboName: "f1",
-      handleSingleModel: async (_body, model, isPanel, signal) => {
+      handleSingleModel: async (_body, model, isPanel) => {
+        const { clientSignal: signal } = getIngressContext();
         if (!isPanel) {
           judgeCalled = true;
           return new Response(
@@ -268,15 +273,15 @@ describe("Phase 5A — Unified Cancellation, abortableSleep & FUSION_PANEL_CANCE
 
     setTimeout(() => clientCtrl.abort(makeResponseAborted()), 30);
     const t0 = Date.now();
-    const abortRes = await handleFusionChat({
+    const abortRes = await runWithIngressContext({ clientSignal: clientCtrl.signal }, () => handleFusionChat({
       body: { model: "f1", messages: [{ role: "user", content: "hi" }] },
       models: ["openai/p1", "openai/p2"],
       judgeModel: "openai/judge",
       tuning: { minPanel: 2, stragglerGraceMs: 1000, panelHardTimeoutMs: 10000 },
       log: silentLog,
       comboName: "f1",
-      clientSignal: clientCtrl.signal,
-      handleSingleModel: async (_body, _model, isPanel, signal) => {
+      handleSingleModel: async (_body, _model, isPanel) => {
+        const { clientSignal: signal } = getIngressContext();
         if (!isPanel) {
           judgeCalledOnAbort = true;
           return new Response("ok", { status: 200 });
@@ -288,7 +293,7 @@ describe("Phase 5A — Unified Cancellation, abortableSleep & FUSION_PANEL_CANCE
           }, { once: true });
         });
       },
-    });
+    }));
 
     expect(abortRes.status).toBe(499);
     expect(abortedPanels).toBe(2);
@@ -382,19 +387,14 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
       // STAGE 1 (Mốc 1): pre-aborted BEFORE fetch -> 0 rows
       const preCtrl = new AbortController();
       preCtrl.abort(makeResponseAborted());
-      const r1 = await handleChatCore({
+      const r1 = await inEnforce({ clientSignal: preCtrl.signal, requestId: "req-stage1" }, () => handleChatCore({
         body: { ...shortBody },
         modelInfo: { provider: "openai-compatible-billing-test", model: "gpt-4o" },
         credentials: creds,
         log: silentLog,
         clientRawRequest: { endpoint: "/v1/chat/completions", headers: {} },
         apiKey: "sk-stage1",
-        isRestrictedIngress: true,
-        isEnforceRestricted: true,
-        skipRemoteImagePrefetch: true,
-        clientSignal: preCtrl.signal,
-        requestId: "req-stage1",
-      });
+      }));
       expect(r1.status).toBe(499);
       expect(db.all(`SELECT * FROM usageHistory WHERE apiKey = ?`, ["sk-stage1"])).toHaveLength(0);
 
@@ -407,20 +407,14 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
       });
       const s2Nested = s2Root.createChild();
       setTimeout(() => s2Ctrl.abort(makeResponseAborted()), 40);
-      const r2 = await handleChatCore({
+      const r2 = await inEnforce({ clientSignal: s2Ctrl.signal, usageCommitter: s2Nested, requestId: "req-stage2" }, () => handleChatCore({
         body: { ...shortBody },
         modelInfo: { provider: "openai-compatible-billing-test", model: "gpt-4o" },
         credentials: creds,
         log: silentLog,
         clientRawRequest: { endpoint: "/v1/chat/completions", headers: {} },
         apiKey: "sk-stage2",
-        isRestrictedIngress: true,
-        isEnforceRestricted: true,
-        skipRemoteImagePrefetch: true,
-        clientSignal: s2Ctrl.signal,
-        usageCommitter: s2Nested,
-        requestId: "req-stage2",
-      });
+      }));
       await s2Root.waitForPersistence();
       expect(r2.status).toBe(499);
       const s2Rows = db.all(`SELECT status, promptTokens, completionTokens FROM usageHistory WHERE apiKey = ?`, ["sk-stage2"]);
@@ -438,10 +432,10 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
         requestId: "req-stage3",
       });
       setTimeout(() => s3Ctrl.abort(makeResponseAborted()), 50);
-      const r3 = await handleComboChat({
+      const r3 = await inEnforce({ clientSignal: s3Ctrl.signal, usageCommitter: s3Root, requestId: "req-stage3" }, () => handleComboChat({
         body: { ...shortBody },
         models: ["openai-compatible-billing-test/gpt-4o"],
-        handleSingleModel: async (b, _m, candCommitter) => {
+        handleSingleModel: async (b) => {
           const coreRes = await handleChatCore({
             body: b,
             modelInfo: { provider: "openai-compatible-billing-test", model: "gpt-4o" },
@@ -449,12 +443,6 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
             log: silentLog,
             clientRawRequest: { endpoint: "/v1/chat/completions", headers: {} },
             apiKey: "sk-stage3",
-            isRestrictedIngress: true,
-            isEnforceRestricted: true,
-            skipRemoteImagePrefetch: true,
-            clientSignal: s3Ctrl.signal,
-            usageCommitter: candCommitter,
-            requestId: "req-stage3",
           });
           return coreRes.response;
         },
@@ -462,9 +450,7 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
         comboName: "c-stage3",
         comboStrategy: "fallback",
         autoSwitch: false,
-        clientSignal: s3Ctrl.signal,
-        usageCommitter: s3Root,
-      });
+      }));
       await s3Root.waitForPersistence();
       expect(r3.status).toBe(499);
       const s3Rows = db.all(`SELECT status, promptTokens FROM usageHistory WHERE apiKey = ?`, ["sk-stage3"]);
@@ -477,20 +463,14 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
       mode = "slow-sse";
       const s4Ctrl = new AbortController();
       const s4Promises = [];
-      const r4 = await handleChatCore({
+      const r4 = await inEnforce({ clientSignal: s4Ctrl.signal, requestId: "req-stage4", trackPersistPromise: (p) => s4Promises.push(p) }, () => handleChatCore({
         body: { ...shortBody },
         modelInfo: { provider: "openai-compatible-billing-test", model: "gpt-4o" },
         credentials: creds,
         log: silentLog,
         clientRawRequest: { endpoint: "/v1/chat/completions", headers: {} },
         apiKey: "sk-stage4",
-        isRestrictedIngress: true,
-        isEnforceRestricted: true,
-        skipRemoteImagePrefetch: true,
-        clientSignal: s4Ctrl.signal,
-        requestId: "req-stage4",
-        trackPersistPromise: (p) => s4Promises.push(p),
-      });
+      }));
       expect(r4.success).toBe(true);
       const reader = r4.response.body.getReader();
       await reader.read(); // receive first frame
@@ -504,11 +484,11 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
 
       // [DONE] idempotency: normal completion + late finalizeOnDisconnect writes ONLY 1 row (status="success")
       let completeCount = 0;
-      const ts = createSSETransformStreamWithLogger(
+      const ts = inEnforce({}, () => createSSETransformStreamWithLogger(
         "openai", "openai", "openai", null, null, "gpt-4o", null, shortBody,
         (_c, u, _t, meta) => { completeCount++; expect(meta.status).toBe("success"); expect(u.prompt_tokens).toBe(12); },
-        "sk-done", null, null, true
-      );
+        "sk-done", null, null
+      ));
       const w = ts.writable.getWriter();
       const r = ts.readable.getReader();
       const drain = (async () => { while (!(await r.read()).done) {} })();
@@ -529,10 +509,11 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
 
     // 1. Combo failover: Candidate 1 zero-content JSON discarded -> 0 rows; Candidate 2 accepted -> 1 row
     const c1Root = createUsageCommitter({ commitFn: (e) => saveRequestUsage(e, { throwOnError: true }), requestId: "req-combo1" });
-    const c1Res = await handleComboChat({
+    const c1Res = await runWithIngressContext({ usageCommitter: c1Root }, () => handleComboChat({
       body: { model: "c1", messages: [{ role: "user", content: "hi" }] },
       models: ["openai/empty-m1", "openai/good-m2"],
-      handleSingleModel: async (_b, model, committer) => {
+      handleSingleModel: async (_b, model) => {
+        const { usageCommitter: committer } = getIngressContext();
         if (model === "openai/empty-m1") {
           await committer.record({ provider: "openai", model: "empty-m1", apiKey: "sk-combo1", tokens: { prompt_tokens: 50, completion_tokens: 0 } });
           return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "" } }] }), {
@@ -550,8 +531,7 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
       comboName: "c1",
       comboStrategy: "fallback",
       autoSwitch: false,
-      usageCommitter: c1Root,
-    });
+    }));
     await c1Root.waitForPersistence();
     expect(c1Res.status).toBe(200);
     const c1Rows = db.all(`SELECT model, completionTokens FROM usageHistory WHERE apiKey = ?`, ["sk-combo1"]);
@@ -561,14 +541,14 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
     // 2. Fusion success (2 panels + 1 SSE judge whose usage arrives AFTER accept() via pass-through!) -> 3 distinct rows!
     const fRoot = createUsageCommitter({ commitFn: (e) => saveRequestUsage(e, { throwOnError: true }), requestId: "req-fusion" });
     let lateJudgeCommitter = null;
-    const fRes = await handleFusionChat({
+    const fRes = await runWithIngressContext({ usageCommitter: fRoot }, () => handleFusionChat({
       body: { model: "f1", stream: true, messages: [{ role: "user", content: "compare" }] },
       models: ["openai/p1", "openai/p2"],
       judgeModel: "openai/judge",
       log: silentLog,
       comboName: "f1",
-      usageCommitter: fRoot,
-      handleSingleModel: async (_b, model, isPanel, _sig, committer) => {
+      handleSingleModel: async (_b, model, isPanel) => {
+        const { usageCommitter: committer } = getIngressContext();
         if (isPanel) {
           await committer.record({ provider: "openai", model, apiKey: "sk-fusion", tokens: { prompt_tokens: 30, completion_tokens: 15 } });
           return new Response(JSON.stringify({ choices: [{ message: { content: `panel ${model}` } }] }), {
@@ -580,7 +560,7 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
         lateJudgeCommitter = committer;
         return new Response("data: [DONE]\n\n", { status: 200, headers: { "content-type": "text/event-stream" } });
       },
-    });
+    }));
     expect(fRes.status).toBe(200);
     // Simulate late SSE completion recording after handleFusionChat already called accept()
     await lateJudgeCommitter.record({ provider: "openai", model: "openai/judge", apiKey: "sk-fusion", tokens: { prompt_tokens: 100, completion_tokens: 40 } });
@@ -590,36 +570,36 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
 
     // 3. Fusion edge cases: answers.length === 0 (503) -> 0 rows; panel.length === 1 -> 1 row
     const f0Root = createUsageCommitter({ commitFn: (e) => saveRequestUsage(e, { throwOnError: true }), requestId: "req-f0" });
-    const f0Res = await handleFusionChat({
+    const f0Res = await runWithIngressContext({ usageCommitter: f0Root }, () => handleFusionChat({
       body: { model: "f0", messages: [{ role: "user", content: "hi" }] },
       models: ["openai/p1", "openai/p2"],
       log: silentLog,
       comboName: "f0",
-      usageCommitter: f0Root,
-      handleSingleModel: async (_b, model, _isPanel, _sig, committer) => {
+      handleSingleModel: async (_b, model) => {
+        const { usageCommitter: committer } = getIngressContext();
         await committer.record({ provider: "openai", model, apiKey: "sk-f0", tokens: { prompt_tokens: 20, completion_tokens: 5 } });
         return new Response("not-json", { status: 200, headers: { "content-type": "application/json" } });
       },
-    });
+    }));
     await f0Root.waitForPersistence();
     expect(f0Res.status).toBe(503);
     expect(db.all(`SELECT * FROM usageHistory WHERE apiKey = ?`, ["sk-f0"])).toHaveLength(0);
 
     const f1Root = createUsageCommitter({ commitFn: (e) => saveRequestUsage(e, { throwOnError: true }), requestId: "req-f1" });
-    const f1Res = await handleFusionChat({
+    const f1Res = await runWithIngressContext({ usageCommitter: f1Root }, () => handleFusionChat({
       body: { model: "f-single", messages: [{ role: "user", content: "hi" }] },
       models: ["openai/only1"],
       log: silentLog,
       comboName: "f-single",
-      usageCommitter: f1Root,
-      handleSingleModel: async (_b, model, _isPanel, _sig, committer) => {
+      handleSingleModel: async (_b, model) => {
+        const { usageCommitter: committer } = getIngressContext();
         await committer.record({ provider: "openai", model, apiKey: "sk-f1", tokens: { prompt_tokens: 25, completion_tokens: 10 } });
         return new Response(JSON.stringify({ choices: [{ message: { content: "solo ok" } }] }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
       },
-    });
+    }));
     await f1Root.waitForPersistence();
     expect(f1Res.status).toBe(200);
     expect(db.all(`SELECT * FROM usageHistory WHERE apiKey = ?`, ["sk-f1"])).toHaveLength(1);
@@ -818,15 +798,15 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
       commitFn: async (entry) => { fusionCommitted.push(entry); },
     });
 
-    const judgeFailRes = await handleFusionChat({
+    const judgeFailRes = await runWithIngressContext({ usageCommitter: fusionRoot }, () => handleFusionChat({
       body: { model: "f-fail", messages: [{ role: "user", content: "hi" }] },
       models: ["openai/p1", "openai/p2"],
       judgeModel: "openai/judge",
       tuning: { minPanel: 2, stragglerGraceMs: 50, panelHardTimeoutMs: 5000 },
       log: silentLog,
       comboName: "f-fail",
-      usageCommitter: fusionRoot,
-      handleSingleModel: async (_body, model, isPanel, _signal, committer) => {
+      handleSingleModel: async (_body, model, isPanel) => {
+        const { usageCommitter: committer } = getIngressContext();
         if (isPanel) {
           committer?.record({ provider: "openai", model, usageCallId: `panel-${model}` });
           return new Response(
@@ -838,7 +818,7 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
         committer?.record({ provider: "openai", model, usageCallId: "judge-fail" });
         return new Response("bad gateway", { status: 502 });
       },
-    });
+    }));
     expect(judgeFailRes.status).toBe(502);
     // Calling accept() afterward must still commit 0 rows because fusionRoot was discarded!
     await fusionRoot.accept();
@@ -852,15 +832,15 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
       commitFn: async (entry) => { singleCommitted.push(entry); },
     });
     let pCalls = 0;
-    const singleFailRes = await handleFusionChat({
+    const singleFailRes = await runWithIngressContext({ usageCommitter: singleRoot }, () => handleFusionChat({
       body: { model: "f-single-fail", messages: [{ role: "user", content: "hi" }] },
       models: ["openai/p1", "openai/p2"],
       judgeModel: "openai/judge",
       tuning: { minPanel: 2, stragglerGraceMs: 50, panelHardTimeoutMs: 5000 },
       log: silentLog,
       comboName: "f-single-fail",
-      usageCommitter: singleRoot,
-      handleSingleModel: async (_body, model, isPanel, _signal, committer) => {
+      handleSingleModel: async (_body, model, isPanel) => {
+        const { usageCommitter: committer } = getIngressContext();
         if (isPanel) {
           pCalls++;
           if (pCalls === 1) {
@@ -874,7 +854,7 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
         }
         return new Response("final-err", { status: 503 });
       },
-    });
+    }));
     expect(singleFailRes.status).toBe(503);
     await singleRoot.accept();
     await singleRoot.waitForPersistence();
@@ -955,7 +935,7 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
     // 2. P1 #2: Passthrough SSE finish_reason (no usage) followed by chunk N+1 real usage=50 in enforce mode
     //    MUST NOT inflate prompt_tokens with +2000 BUFFER_TOKENS (must remain 50, NOT 2017!).
     let capturedUsage = null;
-    const stream = createPassthroughStreamWithLogger(
+    const stream = inEnforce({}, () => createPassthroughStreamWithLogger(
       "openai",
       null,
       "gpt-4o",
@@ -963,9 +943,8 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
       { model: "gpt-4o", messages: [{ role: "user", content: "hi" }] },
       (_out, u) => { capturedUsage = u; },
       "sk-r4-sse",
-      null,
-      true // isEnforceRestricted = true
-    );
+      null
+    ));
     const writer = stream.writable.getWriter();
     const reader = stream.readable.getReader();
     const enc = new TextEncoder();
@@ -986,21 +965,21 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
       requestId: "req-r4-nested-discard",
       commitFn: async (entry) => { nestedCommitted.push(entry); },
     });
-    const nestedRes = await handleComboChat({
+    const nestedRes = await runWithIngressContext({ usageCommitter: outerRoot }, () => handleComboChat({
       body: { model: "outer", messages: [{ role: "user", content: "hi" }] },
       models: ["inner-combo", "openai/gpt-4o"],
       comboName: "outer",
       log: silentLog,
-      usageCommitter: outerRoot,
-      handleSingleModel: async (b, m, outerCandCommitter) => {
+      handleSingleModel: async (b, m) => {
+        const { usageCommitter: outerCandCommitter } = getIngressContext();
         if (m === "inner-combo") {
           return handleComboChat({
             body: b,
             models: ["bad/empty-model"],
             comboName: "inner-combo",
             log: silentLog,
-            usageCommitter: outerCandCommitter,
-            handleSingleModel: async (_b2, m2, innerCandCommitter) => {
+            handleSingleModel: async (_b2, m2) => {
+              const { usageCommitter: innerCandCommitter } = getIngressContext();
               innerCandCommitter?.record({ provider: "bad", model: m2, usageCallId: "inner-empty-call" });
               return new Response(
                 JSON.stringify({ choices: [{ message: { content: "" }, finish_reason: "in_progress" }] }),
@@ -1015,7 +994,7 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
       },
-    });
+    }));
     expect(nestedRes.status).toBe(200);
     await outerRoot.waitForPersistence();
     expect(nestedCommitted.map((e) => e.usageCallId)).toEqual(["outer-good-call"]);
@@ -1039,17 +1018,16 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
     });
     const fCtrl = new AbortController();
     setTimeout(() => fCtrl.abort(makeResponseAborted()), 25);
-    const fAbortRes = await handleFusionChat({
+    const fAbortRes = await runWithIngressContext({ clientSignal: fCtrl.signal, usageCommitter: fusionCancelRoot }, () => handleFusionChat({
       body: { model: "f-unwind", messages: [{ role: "user", content: "hi" }] },
       models: ["openai/p1", "openai/p2"],
       judgeModel: "openai/judge",
       tuning: { minPanel: 2, stragglerGraceMs: 500, panelHardTimeoutMs: 5000 },
       log: silentLog,
       comboName: "f-unwind",
-      clientSignal: fCtrl.signal,
-      usageCommitter: fusionCancelRoot,
-      handleSingleModel: async (_b, model, _isPanel, sig, pCommitter) =>
+      handleSingleModel: async (_b, model) =>
         new Promise((resolve) => {
+          const { clientSignal: sig, usageCommitter: pCommitter } = getIngressContext();
           sig.addEventListener("abort", () => {
             // Simulate async unwinding (40ms) before Stage-2 cancel entry is recorded
             setTimeout(() => {
@@ -1058,7 +1036,7 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
             }, 40);
           }, { once: true });
         }),
-    });
+    }));
     expect(fAbortRes.status).toBe(499);
     await fusionCancelRoot.waitForPersistence();
     expect(fusionCancelCommitted.map((e) => e.usageCallId).sort()).toEqual(["stage2-openai/p1", "stage2-openai/p2"]);
@@ -1076,18 +1054,14 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
     await new Promise((r) => noUsageUpstream.listen(0, "127.0.0.1", r));
     const noUsageUrl = `http://127.0.0.1:${noUsageUpstream.address().port}/v1`;
     try {
-      const noUsageRes = await handleChatCore({
+      const noUsageRes = await inEnforce({ requestId: "req-r4-nou" }, () => handleChatCore({
         body: { model: "openai-compatible-nou/gpt-4o", stream: false, messages: [{ role: "user", content: "Hello world!" }] },
         modelInfo: { provider: "openai-compatible-nou", model: "gpt-4o" },
         credentials: { apiKey: "sk-up", providerSpecificData: { baseUrl: noUsageUrl } },
         log: silentLog,
         clientRawRequest: { endpoint: "/v1/chat/completions", headers: {} },
         apiKey: "sk-r4-nonstream-fallback",
-        isRestrictedIngress: true,
-        isEnforceRestricted: true,
-        skipRemoteImagePrefetch: true,
-        requestId: "req-r4-nou",
-      });
+      }));
       expect(noUsageRes.success).toBe(true);
       await new Promise((r) => setTimeout(r, 30));
       const nouRows = db.all(`SELECT promptTokens, completionTokens FROM usageHistory WHERE apiKey = ?`, ["sk-r4-nonstream-fallback"]);
@@ -1150,7 +1124,7 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
     const { createSSETransformStreamWithLogger } = await import("open-sse/utils/stream.js");
     const { FORMATS } = await import("open-sse/translator/formats.js");
     let codexCancelUsage = null;
-    const codexStream = createSSETransformStreamWithLogger(
+    const codexStream = inEnforce({}, () => createSSETransformStreamWithLogger(
       FORMATS.OPENAI_RESPONSES,
       FORMATS.OPENAI,
       "codex",
@@ -1162,9 +1136,8 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
       (_out, u) => { codexCancelUsage = u; },
       "sk-r5-codex",
       null,
-      null,
-      true // isEnforceRestricted
-    );
+      null
+    ));
     const cWriter = codexStream.writable.getWriter();
     const cReader = codexStream.readable.getReader();
     const drainCodex = (async () => {
@@ -1281,11 +1254,11 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
 
     // PASSTHROUGH flush() parses unterminated trailing data: chunk (no final \n)
     let tailUsage = null;
-    const tailStream = createPassthroughStreamWithLogger(
+    const tailStream = inEnforce({}, () => createPassthroughStreamWithLogger(
       "openai", null, "gpt-4o", "c-tail",
       { model: "gpt-4o", messages: [{ role: "user", content: "hello" }] },
-      (_out, u) => { tailUsage = u; }, "sk-tail", null, true
-    );
+      (_out, u) => { tailUsage = u; }, "sk-tail", null
+    ));
     const tw = tailStream.writable.getWriter();
     const tr = tailStream.readable.getReader();
     const drainTail = (async () => { while (!(await tr.read()).done) {} })();
@@ -1297,11 +1270,11 @@ describe("Phase 5B — Deferred Billing (usageCommitter), 4 client_cancel Stages
 
     // Accepted 0-content content_filter stream without usage still bills prompt_tokens in enforce mode
     let cfUsage = null;
-    const cfStream = createPassthroughStreamWithLogger(
+    const cfStream = inEnforce({}, () => createPassthroughStreamWithLogger(
       "openai", null, "gpt-4o", "c-cf",
       { model: "gpt-4o", messages: [{ role: "user", content: "A prompt that gets content filtered by upstream." }] },
-      (_out, u) => { cfUsage = u; }, "sk-cf", null, true
-    );
+      (_out, u) => { cfUsage = u; }, "sk-cf", null
+    ));
     const cw = cfStream.writable.getWriter();
     const cr = cfStream.readable.getReader();
     const drainCf = (async () => { while (!(await cr.read()).done) {} })();

@@ -12,7 +12,7 @@ import { saveRequestDetail } from "@/lib/usageDb.js";
 import { callResult } from "@/lib/auditPayload.js";
 import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
 import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
-import { isInRestrictedLogContext, formatSafeErrorForLog, bindRestrictedLogContext } from "../../utils/restrictedLogContext.js";
+import { getIngressContext, formatSafeErrorForLog, bindRestrictedLogContext } from "../../utils/restrictedLogContext.js";
 
 // Codex returns Responses API SSE → which client format to translate INTO, by request sourceFormat.
 // Gemini-family all map to ANTIGRAVITY decoder; unknown sources fall back to OPENAI.
@@ -27,7 +27,7 @@ const CODEX_SOURCE_TO_TARGET = {
 /**
  * Determine which SSE transform stream to use based on provider/format.
  */
-function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete, apiKey, credentials, isEnforceRestricted = false }) {
+function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete, apiKey, credentials }) {
   const isDroidCLI = userAgent?.toLowerCase().includes("droid") || userAgent?.toLowerCase().includes("codex-cli");
   // Responses-API providers (e.g. codex) emit Responses SSE → translate into client format
   const isResponsesProvider = PROVIDERS[provider]?.format === FORMATS.OPENAI_RESPONSES;
@@ -35,31 +35,32 @@ function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent,
 
   if (needsCodexTranslation) {
     const codexTarget = CODEX_SOURCE_TO_TARGET[sourceFormat] || FORMATS.OPENAI;
-    return createSSETransformStreamWithLogger(FORMATS.OPENAI_RESPONSES, codexTarget, provider, reqLogger, toolNameMap, model, connectionId, body, onStreamComplete, apiKey, customToolNames, credentials, isEnforceRestricted);
+    return createSSETransformStreamWithLogger(FORMATS.OPENAI_RESPONSES, codexTarget, provider, reqLogger, toolNameMap, model, connectionId, body, onStreamComplete, apiKey, customToolNames, credentials);
   }
 
   if (needsTranslation(targetFormat, sourceFormat)) {
-    return createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider, reqLogger, toolNameMap, model, connectionId, body, onStreamComplete, apiKey, customToolNames, credentials, isEnforceRestricted);
+    return createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider, reqLogger, toolNameMap, model, connectionId, body, onStreamComplete, apiKey, customToolNames, credentials);
   }
 
   // The passthrough path has no format translation, so the fingerprint's tool
   // rename map (read -> read_client) has to be handed over explicitly —
   // otherwise the client receives a call to a tool it never declared (#4986).
-  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap, isEnforceRestricted);
+  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap);
 }
 
 /**
  * Handle streaming response — pipe provider SSE through transform stream to client.
  */
-export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, pxpipe, reqTag, log, credentials, isRestrictedIngress = false, isEnforceRestricted = false, clientSignal = null }) {
-  const restrictedLog = isRestrictedIngress || isEnforceRestricted || isInRestrictedLogContext();
+export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, pxpipe, reqTag, log, credentials }) {
   if (onRequestSuccess) {
     Promise.resolve()
       .then(onRequestSuccess)
       .catch(err => {
-        console.error("[ChatCore] onRequestSuccess failed:", isInRestrictedLogContext() ? formatSafeErrorForLog(err, null, true) : (err?.message || err));
+        console.error("[ChatCore] onRequestSuccess failed:", formatSafeErrorForLog(err));
       });
   }
+
+  const { restricted: restrictedLog } = getIngressContext();
 
   // When upstream returns HTML/text instead of SSE (e.g. Cloudflare 5xx error
   // page), piping it through the SSE transform stream causes Next.js
@@ -100,32 +101,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
     };
   }
 
-  let detachAbortListener = null;
-  const wrappedOnStreamComplete = bindRestrictedLogContext((...args) => {
-    detachAbortListener?.();
-    onStreamComplete?.(...args);
-  }, restrictedLog);
-
-  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete: wrappedOnStreamComplete, apiKey, credentials, isEnforceRestricted });
-
-  // Also wire clientSignal abort directly to finalizeOnDisconnect for Mốc 4 when
-  // client socket drops before reader.cancel() runs. Bound with ALS snapshot so
-  // Layer 4 redaction stays active even when triggered by TCP socket close.
-  if (isEnforceRestricted && clientSignal) {
-    const onClientAbort = bindRestrictedLogContext(() => {
-      detachAbortListener?.();
-      transformStream.finalizeOnDisconnect?.("client_cancel");
-    }, restrictedLog);
-    detachAbortListener = () => {
-      try { clientSignal.removeEventListener("abort", onClientAbort); } catch {}
-      detachAbortListener = null;
-    };
-    if (clientSignal.aborted) {
-      onClientAbort();
-    } else {
-      clientSignal.addEventListener("abort", onClientAbort, { once: true });
-    }
-  }
+  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, userAgent, reqLogger, toolNameMap, customToolNames, model, connectionId, body, onStreamComplete, apiKey, credentials });
 
   // Terminal bytes when the stream aborts after HTTP 200 was already sent, so the
   // client sees a real error instead of a silently truncated stream.
@@ -136,23 +112,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
     ? buildAbortedResponsesTerminalBytes
     : (message) => buildStreamErrorBytes(HTTP_STATUS.GATEWAY_TIMEOUT, message, sourceFormat);
   const stallTimeoutMs = PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS;
-  const transformedBody = pipeWithDisconnect(
-    providerResponse,
-    transformStream,
-    streamController,
-    onAbortTerminal,
-    stallTimeoutMs,
-    {
-      onCancel: isEnforceRestricted
-        ? bindRestrictedLogContext((reason) => {
-            detachAbortListener?.();
-            if (reason !== "combo_discard") {
-              transformStream.finalizeOnDisconnect?.("client_cancel");
-            }
-          }, restrictedLog)
-        : null,
-    }
-  );
+  const transformedBody = pipeWithDisconnect(providerResponse, transformStream, streamController, onAbortTerminal, stallTimeoutMs);
 
   saveRequestDetail(buildRequestDetail({
     provider, model, connectionId,
@@ -163,7 +123,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
     pxpipe,
     status: "success"
   }, { id: streamDetailId }, { isRestrictedIngress: restrictedLog }), apiKey).catch(err => {
-    console.error("[RequestDetail] Failed to save streaming request:", restrictedLog || isInRestrictedLogContext() ? formatSafeErrorForLog(err, null, true) : err.message);
+    console.error("[RequestDetail] Failed to save streaming request:", restrictedLog ? formatSafeErrorForLog(err, null, true) : err.message);
   });
 
   return {
@@ -175,10 +135,12 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
 /**
  * Build onStreamComplete callback for streaming usage tracking.
  */
-export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestStartTime, body, stream, clientRawRequest, pxpipe, reqTag, log, isRestrictedIngress = false, isEnforceRestricted = false, usageCommitter = null, requestId = null, onPersistError = null, trackPersistPromise = null }) {
+export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, reqTag, log }) {
   const streamDetailId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
-  const usageCallId = isEnforceRestricted ? crypto.randomUUID() : null;
-  const restrictedLog = isRestrictedIngress || isEnforceRestricted || isInRestrictedLogContext();
+  // Captured here: for local traffic the callback below runs outside the context.
+  const ingress = getIngressContext();
+  const usageCallId = ingress.enforce ? crypto.randomUUID() : null;
+  const restrictedLog = ingress.restricted;
 
   const onStreamComplete = bindRestrictedLogContext((contentObj, usage, ttftAt, meta = null) => {
     const status = meta?.status || "success";
@@ -195,34 +157,18 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
       response: callResult(status, meta?.reason),
       pxpipe,
       status
-    }, { id: streamDetailId }, { isRestrictedIngress: restrictedLog || isInRestrictedLogContext() }), apiKey).catch(err => {
-      console.error("[RequestDetail] Failed to update streaming content:", restrictedLog || isInRestrictedLogContext() ? formatSafeErrorForLog(err, null, true) : err.message);
+    }, { id: streamDetailId }, { isRestrictedIngress: restrictedLog }), apiKey).catch(err => {
+      console.error("[RequestDetail] Failed to update streaming content:", restrictedLog ? formatSafeErrorForLog(err, null, true) : err.message);
     });
 
     // Persist stream usage to DB (no console line; the "📊 done" line below is authoritative)
-    const persistP = saveUsageStats({
-      provider,
-      model,
-      tokens: usage,
-      connectionId,
-      apiKey,
-      endpoint: clientRawRequest?.endpoint,
-      label: "STREAM USAGE",
-      silent: true,
-      status,
-      requestId,
-      usageCallId,
-      isEnforceRestricted,
-      usageCommitter,
-      onPersistError,
-    });
-    trackPersistPromise?.(persistP);
-    if (isEnforceRestricted && status === "client_cancel" && usageCommitter) {
-      const cancelP = usageCommitter.commitOnClientCancel();
-      trackPersistPromise?.(cancelP);
+    saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, label: "STREAM USAGE", silent: true, status, ingress, usageCallId });
+    if (status === "client_cancel" && ingress.usageCommitter) {
+      const cancelJob = ingress.usageCommitter.commitOnClientCancel(); // must run even with nothing tracking it
+      ingress.trackPersistPromise?.(cancelJob);
     }
     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency }));
-  }, restrictedLog);
+  });
 
   return { onStreamComplete, streamDetailId };
 }

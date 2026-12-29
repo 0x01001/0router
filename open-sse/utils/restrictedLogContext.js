@@ -9,13 +9,59 @@ function getAls() {
   return globalThis[ALS_SYMBOL];
 }
 
+const NO_INGRESS = Object.freeze({
+  restricted: false, // came through a restricted domain, whatever the mode
+  enforce: false, // restricted, and RESTRICTED_INGRESS_MODE=enforce
+  skipRemoteImagePrefetch: false,
+  clientSignal: null,
+  usageCommitter: null,
+  requestId: null,
+  onPersistError: null,
+  trackPersistPromise: null,
+  // withIngress()/authorizeIngress() add what only the handlers need: endpoint, config, apiKey, keyAccess, …
+});
+
+/**
+ * Ingress state of the request being served (all off outside of one). Handlers and the
+ * engine read it here instead of taking parameters, so upstream's signatures stay as they are.
+ * Read it while setting up a stream, not inside its callbacks: those may run outside the context.
+ */
+export function getIngressContext() {
+  return getAls().getStore() || NO_INGRESS;
+}
+
+/** Runs `fn(context)` with `patch` applied on top of the current ingress state. */
+export function runWithIngressContext(patch, fn) {
+  const store = { ...getIngressContext(), ...patch };
+  return getAls().run(store, fn, store);
+}
+
+/**
+ * Ingress state for a combo or fusion. The outermost one opens the request's usage committer,
+ * so usage waits until a candidate is accepted; a nested one reuses its candidate's.
+ */
+export function openComboIngress() {
+  const ctx = getIngressContext();
+  if (ctx.createUsageCommitter && !ctx.usageCommitter) ctx.usageCommitter = ctx.createUsageCommitter();
+  return ctx;
+}
+
 /**
  * Runs `fn` inside a restricted-ingress AsyncLocalStorage context so concurrent
  * local requests in the same Node process remain 100% unaffected.
  */
 export function runWithRestrictedLogContext(fn, meta = { restricted: true }) {
-  const store = { restricted: true, ...(meta && typeof meta === "object" ? meta : {}) };
+  const store = { ...NO_INGRESS, restricted: true, ...(meta && typeof meta === "object" ? meta : {}) };
   return getAls().run(store, fn);
+}
+
+/** Client headers the engine may see: on restricted ingress, without credentials and x-9r-* internals. */
+export function stripIngressHeaders(headers) {
+  if (!isInRestrictedLogContext()) return headers;
+  return Object.fromEntries(Object.entries(headers || {}).filter(([k]) => {
+    const lower = k.toLowerCase();
+    return !lower.startsWith("x-9r-") && !["authorization", "cookie", "x-api-key", "x-goog-api-key"].includes(lower);
+  }));
 }
 
 export function isInRestrictedLogContext() {
@@ -34,12 +80,17 @@ export function bindRestrictedLogContext(fn, forceRestricted = false) {
   if (!activeStore?.restricted && !forceRestricted) {
     return fn;
   }
-  const capturedStore = activeStore?.restricted ? activeStore : { restricted: true };
+  const capturedStore = activeStore?.restricted ? activeStore : { ...NO_INGRESS, restricted: true };
   if (typeof AsyncLocalStorage.snapshot === "function" && activeStore?.restricted) {
     const runInSnapshot = AsyncLocalStorage.snapshot();
     return (...args) => runInSnapshot(fn, ...args);
   }
   return (...args) => getAls().run(capturedStore, () => fn(...args));
+}
+
+/** bindRestrictedLogContext() for every method of a TransformStream/ReadableStream definition. */
+export function bindRestrictedMethods(methods) {
+  return Object.fromEntries(Object.entries(methods).map(([name, fn]) => [name, bindRestrictedLogContext(fn)]));
 }
 
 /**

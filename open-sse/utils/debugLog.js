@@ -9,7 +9,8 @@ function ts() {
 }
 
 export function dbg(tag, msg) {
-  if (!isDev || isInRestrictedLogContext()) return;
+  if (isInRestrictedLogContext()) return;
+  if (!isDev) return;
   console.log(`[${ts()}] 🐛 [DBG:${tag}] ${msg}`);
 }
 

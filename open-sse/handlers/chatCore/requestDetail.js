@@ -3,7 +3,7 @@ import { saveRequestUsage, appendRequestLog, saveRequestDetail } from "@/lib/usa
 import { userText } from "@/lib/auditPayload.js";
 import { COLORS } from "../../utils/stream.js";
 import { canonicalizeUsage, estimateInputTokens, estimateOutputTokens } from "../../utils/usageTracking.js";
-import { isInRestrictedLogContext } from "../../utils/restrictedLogContext.js";
+import { getIngressContext, isInRestrictedLogContext } from "../../utils/restrictedLogContext.js";
 
 /** The system prompt, tools and earlier turns stay out of the record: they made up nearly all of its size. */
 export function extractRequestConfig(body, stream) {
@@ -143,13 +143,11 @@ export function saveUsageStats({
   endpoint,
   label = "USAGE",
   silent = false,
-  requestId = null,
-  usageCallId = null,
   status = "success",
-  isEnforceRestricted = false,
-  usageCommitter = null,
-  onPersistError = null,
+  ingress = getIngressContext(), // stream callbacks pass the one captured at setup
+  usageCallId = ingress.enforce ? crypto.randomUUID() : null,
 }) {
+  const { requestId, enforce, usageCommitter, onPersistError, trackPersistPromise } = ingress;
   if (!tokens || typeof tokens !== "object") return Promise.resolve();
 
   const inTokens = tokens.input_tokens ?? tokens.prompt_tokens ?? 0;
@@ -183,29 +181,30 @@ export function saveUsageStats({
     ...(usageCallId ? { usageCallId } : {}),
   };
 
+  let job;
   if (usageCommitter) {
-    return usageCommitter.record(entry);
-  }
-
-  if (isEnforceRestricted) {
-    return saveRequestUsage(entry, { throwOnError: true }).catch((err) => {
+    job = usageCommitter.record(entry);
+  } else if (enforce) {
+    job = saveRequestUsage(entry, { throwOnError: true }).catch((err) => {
       try {
         onPersistError?.(err, entry);
       } catch {}
     });
+  } else {
+    job = saveRequestUsage(entry).catch(() => {});
   }
-
-  return saveRequestUsage(entry).catch(() => {});
+  trackPersistPromise?.(job);
+  return job;
 }
 
 /**
  * In enforce restricted-ingress mode, if an upstream returns a successful non-streaming
  * or forced-SSE-to-JSON completion with missing/zero usage, compute unbuffered fallback
  * input+output tokens (NO +2000 BUFFER_TOKENS) so quota/billing cannot be bypassed.
- * On localhost (`isEnforceRestricted === false`), returns `usage` untouched.
+ * Anywhere else, returns `usage` untouched.
  */
-export function ensureEnforceUsageFallback(usage, body, outputText, isEnforceRestricted = false) {
-  if (!isEnforceRestricted) return usage;
+export function ensureEnforceUsageFallback(usage, body, outputText) {
+  if (!getIngressContext().enforce) return usage;
   const inTok = Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0);
   const outTok = Number(usage?.completion_tokens ?? usage?.output_tokens ?? 0);
   if (inTok > 0 || outTok > 0) return usage;
@@ -233,11 +232,8 @@ export function recordStage2ClientCancelUsage({
   connectionId,
   apiKey,
   endpoint,
-  requestId = null,
-  usageCommitter = null,
-  onPersistError = null,
-  trackPersistPromise = null,
 }) {
+  const { usageCommitter, trackPersistPromise } = getIngressContext();
   const estIn = Math.max(1, estimateInputTokens(body));
   const cancelTokens = {
     prompt_tokens: estIn,
@@ -245,22 +241,7 @@ export function recordStage2ClientCancelUsage({
     total_tokens: estIn,
     estimated: true,
   };
-  const persistP = saveUsageStats({
-    provider,
-    model,
-    tokens: cancelTokens,
-    connectionId,
-    apiKey,
-    endpoint,
-    silent: true,
-    status: "client_cancel",
-    requestId,
-    usageCallId: crypto.randomUUID(),
-    isEnforceRestricted: true,
-    usageCommitter,
-    onPersistError,
-  });
-  trackPersistPromise?.(persistP);
+  saveUsageStats({ provider, model, tokens: cancelTokens, connectionId, apiKey, endpoint, silent: true, status: "client_cancel" });
   if (usageCommitter) {
     const cancelP = usageCommitter.commitOnClientCancel();
     trackPersistPromise?.(cancelP);

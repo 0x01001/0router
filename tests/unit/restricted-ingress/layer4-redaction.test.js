@@ -173,7 +173,7 @@ describe("Phase 4 — Layer 4 Two-Layer Redaction (AsyncLocalStorage & formatSaf
 
   it("redacts upstream HTML/error bodies, DB lastError, stream/parse/refresh/combo errors & skips disk logs on restricted ingress", async () => {
     vi.resetModules();
-    const { runWithRestrictedLogContext } = await import("open-sse/utils/restrictedLogContext.js");
+    const { runWithRestrictedLogContext, runWithIngressContext } = await import("open-sse/utils/restrictedLogContext.js");
     const { handleStreamingResponse } = await import("open-sse/handlers/chatCore/streamingHandler.js");
     const { handleNonStreamingResponse } = await import("open-sse/handlers/chatCore/nonStreamingHandler.js");
     const { createStreamController } = await import("open-sse/utils/streamHandler.js");
@@ -212,17 +212,14 @@ describe("Phase 4 — Layer 4 Two-Layer Redaction (AsyncLocalStorage & formatSaf
 
       await runWithRestrictedLogContext(async () => {
         // 1. chatCore uses createNoOpLogger (no disk files) and sanitizes 502 error log + client response
-        const coreRes = await handleChatCore({
+        const coreRes = await runWithIngressContext({ enforce: true, skipRemoteImagePrefetch: true }, () => handleChatCore({
           body: { model: "openai-compatible-redaction-test/gpt-4o", stream: false, messages: [{ role: "user", content: LEAK_MARKER }] },
           modelInfo: { provider: "openai-compatible-redaction-test", model: "gpt-4o" },
           credentials: { apiKey: "sk-upstream-secret", providerSpecificData: { baseUrl: mockBaseUrl } },
           log: logger,
           clientRawRequest: { endpoint: "/v1/chat/completions", headers: {}, body: { secret: LEAK_MARKER } },
           connectionId: conn.id,
-          isRestrictedIngress: true,
-          isEnforceRestricted: true,
-          skipRemoteImagePrefetch: true,
-        });
+        }));
         expect(coreRes.success).toBe(false);
         expect(await coreRes.response.text()).not.toContain(LEAK_MARKER);
 
@@ -477,7 +474,8 @@ describe("Phase 4 — Layer 4 Two-Layer Redaction (AsyncLocalStorage & formatSaf
     // Note: passthroughTs above wasn't created via createSSEStream, so also verify createSSEStream binds transform!
     const { createPassthroughStreamWithLogger } = await import("open-sse/utils/stream.js");
     const sseTs = runWithRestrictedLogContext(() =>
-      createPassthroughStreamWithLogger("openai", null, "gpt-4o", "c1", {}, null, "sk-1", null, true)
+      createPassthroughStreamWithLogger("openai", null, "gpt-4o", "c1", {}, null, "sk-1", null),
+      { enforce: true }
     );
     let alsInFlush = null;
     const origLog = console.log;
